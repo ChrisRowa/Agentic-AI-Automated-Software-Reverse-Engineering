@@ -1,18 +1,18 @@
 import React from 'react'
 import { useNavigate } from 'react-router-dom'
-import { 
-  Brain, Upload, GitBranch, Code2, Network, Shield, 
+import {
+  Brain, Upload, GitBranch, Code2, Network, Shield,
   ChevronRight, Zap, Eye, FileSearch, ArrowRight,
   CheckCircle2, Layers, GitGraph
 } from 'lucide-react'
 
 const FEATURES = [
-  { icon: <GitGraph size={20}/>, title: 'Program Knowledge Graph', desc: 'Builds a structured graph of your entire codebase — files, classes, functions, dependencies.' },
-  { icon: <Brain size={20}/>, title: 'LangGraph Multi-Agent AI', desc: 'Specialized agents for code understanding, UML, slicing, traceability, and verification.' },
-  { icon: <Shield size={20}/>, title: 'Evidence-Based Verification', desc: 'Every AI claim is verified against actual source code. No hallucination.' },
-  { icon: <Layers size={20}/>, title: 'Hierarchical Reconstruction', desc: 'Understand software at every level: function → class → module → system.' },
-  { icon: <FileSearch size={20}/>, title: 'Hybrid RAG Retrieval', desc: 'Semantic + lexical + graph retrieval for precise, context-aware answers.' },
-  { icon: <Eye size={20}/>, title: 'Program Slicing', desc: 'Forward, backward, and feature slices to trace how features are implemented.' },
+  { icon: <GitGraph size={20} />, title: 'Program Knowledge Graph', desc: 'Builds a structured graph of your entire codebase — files, classes, functions, dependencies.' },
+  { icon: <Brain size={20} />, title: 'LangGraph Multi-Agent AI', desc: 'Specialized agents for code understanding, UML, slicing, traceability, and verification.' },
+  { icon: <Shield size={20} />, title: 'Evidence-Based Verification', desc: 'Every AI claim is verified against actual source code. No hallucination.' },
+  { icon: <Layers size={20} />, title: 'Hierarchical Reconstruction', desc: 'Understand software at every level: function → class → module → system.' },
+  { icon: <FileSearch size={20} />, title: 'Hybrid RAG Retrieval', desc: 'Semantic + lexical + graph retrieval for precise, context-aware answers.' },
+  { icon: <Eye size={20} />, title: 'Program Slicing', desc: 'Forward, backward, and feature slices to trace how features are implemented.' },
 ]
 
 const WORKFLOW = [
@@ -60,7 +60,6 @@ export default function LandingPage() {
           <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full 
                           bg-brand-600/15 border border-brand-600/30 text-brand-300 text-xs font-medium mb-8">
             <Zap size={12} />
-            Final Year Engineering Project — AIML
           </div>
 
           <h1 className="text-5xl md:text-7xl font-extrabold text-slate-50 leading-tight mb-6">
@@ -70,8 +69,8 @@ export default function LandingPage() {
           </h1>
 
           <p className="text-lg md:text-xl text-slate-400 max-w-3xl mx-auto mb-10 leading-relaxed">
-            Upload any repository. Get an evidence-backed System Reconstruction Report — 
-            architecture, call graphs, dependency analysis, program slices, UML diagrams, 
+            Upload any repository. Get an evidence-backed System Reconstruction Report —
+            architecture, call graphs, dependency analysis, program slices, UML diagrams,
             and AI explanations, all grounded in actual source code.
           </p>
 
@@ -92,7 +91,7 @@ export default function LandingPage() {
             </button>
           </div>
 
-"          {/* Stats row */}
+          "          {/* Stats row */}
           <div className="mt-16 grid grid-cols-2 md:grid-cols-3 gap-4 max-w-3xl mx-auto">
             {[
               { label: 'Languages Supported', value: '4+' },
@@ -191,7 +190,7 @@ export default function LandingPage() {
                   No Evidence → No Factual Claim
                 </h3>
                 <p className="text-slate-400 mb-4">
-                  Unlike generic AI tools, every factual statement in ReverseAI is linked to 
+                  Unlike generic AI tools, every factual statement in ReverseAI is linked to
                   actual source code. Our verification engine classifies all AI-generated claims:
                 </p>
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-3">

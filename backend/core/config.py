@@ -56,7 +56,7 @@ class Settings(BaseSettings):
     max_single_file_size_mb: int = Field(default=10, alias="MAX_SINGLE_FILE_SIZE_MB", validation_alias="MAX_SINGLE_FILE_SIZE_MB")
     secret_key: str = Field(default="changeme", alias="SECRET_KEY", validation_alias="SECRET_KEY")
     allowed_origins: str = Field(
-        default="http://localhost:5173,http://localhost:3000",
+        default="http://localhost:5173,http://localhost:3000,http://127.0.0.1:5173,http://127.0.0.1:3000,http://localhost:8000,http://127.0.0.1:8000",
         alias="ALLOWED_ORIGINS", validation_alias="ALLOWED_ORIGINS",
     )
 

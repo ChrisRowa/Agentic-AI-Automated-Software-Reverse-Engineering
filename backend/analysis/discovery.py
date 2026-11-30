@@ -77,12 +77,19 @@ LANGUAGE_EXTENSIONS: Dict[str, str] = {
     ".md": "Markdown",
     ".rst": "reStructuredText",
     ".txt": "Text",
+    ".adb": "Ada",
+    ".ads": "Ada",
+    ".vhd": "VHDL",
+    ".vhdl": "VHDL",
     ".dockerfile": "Dockerfile",
     ".makefile": "Makefile",
 }
 
 # Supported for deep analysis (AST + call graph)
-DEEPLY_SUPPORTED = {"Python", "JavaScript", "TypeScript", "Java"}
+DEEPLY_SUPPORTED = {
+    "Python", "JavaScript", "TypeScript", "Java",
+    "C", "C++", "C/C++ Header", "Ada", "VHDL"
+}
 
 CONFIG_FILENAMES = {
     "package.json", "tsconfig.json", "babel.config.js", "webpack.config.js",
@@ -230,6 +237,12 @@ class RepositoryDiscovery:
                     if len(content_samples) < 50 and content:
                         content_samples[str(rel_path)] = content[:2000]
 
+                # Single-pass content hash without redundant disk re-reads
+                if content is not None and size <= 500_000:
+                    c_hash = hashlib.md5(content.encode("utf-8", errors="replace")).hexdigest()
+                else:
+                    c_hash = file_hash(fpath)
+
                 file_records.append({
                     "relative_path": str(rel_path).replace("\\", "/"),
                     "filename": fname,
@@ -240,7 +253,7 @@ class RepositoryDiscovery:
                     "is_test_file": is_test_file(fpath),
                     "is_config_file": is_config_file(fpath),
                     "is_documentation": is_doc_file(fpath),
-                    "content_hash": file_hash(fpath),
+                    "content_hash": c_hash,
                     "module_name": self._infer_module(rel_path),
                 })
                 all_files.append(fpath)
@@ -249,6 +262,13 @@ class RepositoryDiscovery:
         primary_language = None
         if lang_counts:
             primary_language = max(lang_counts, key=lambda k: lang_loc.get(k, 0))
+
+        # Count supported source files for deep reverse engineering analysis
+        supported_source_files = [
+            f for f in file_records
+            if f.get("language") in DEEPLY_SUPPORTED
+        ]
+        supported_source_count = len(supported_source_files)
 
         # Language distribution as percentages
         total_loc = sum(lang_loc.values()) or 1
@@ -290,6 +310,8 @@ class RepositoryDiscovery:
             "unsupported_languages": [
                 lang for lang in lang_counts if lang not in DEEPLY_SUPPORTED
             ],
+            "supported_source_count": supported_source_count,
+            "supported_source_files": [f["relative_path"] for f in supported_source_files],
         }
 
         logger.info(
@@ -377,3 +399,36 @@ class RepositoryDiscovery:
             return result
 
         return to_list(tree["children"])
+
+
+def scan_repository(extraction_path: str) -> Dict[str, Any]:
+    """
+    Convenience wrapper for RepositoryDiscovery.
+    Discovers files, languages, frameworks, entry points, and unsupported files.
+    """
+    discovery = RepositoryDiscovery(extraction_path)
+    manifest = discovery.discover()
+
+    # Identify entry points
+    entry_points = []
+    for f in manifest.get("files", []):
+        fname = f.get("filename", "").lower()
+        rel_path = f.get("relative_path", "")
+        if fname in {"main.py", "app.py", "index.js", "index.ts", "server.js", "server.ts", "main.go", "main.rs", "program.cs"}:
+            entry_points.append({"path": rel_path, "type": "PRIMARY_ENTRY"})
+        elif fname in {"manage.py", "wsgi.py", "asgi.py"}:
+            entry_points.append({"path": rel_path, "type": "FRAMEWORK_ENTRY"})
+
+    manifest["entry_points"] = entry_points
+    manifest["total_lines"] = manifest.get("total_loc", 0)
+    manifest["languages"] = manifest.get("language_distribution", {})
+    manifest["frameworks"] = manifest.get("detected_frameworks", [])
+    manifest["configs"] = [{"name": cf, "path": cf, "type": "CONFIG"} for cf in manifest.get("config_files", [])]
+
+    unsupported = [
+        f["relative_path"] for f in manifest.get("files", [])
+        if f.get("language") and f.get("language") not in DEEPLY_SUPPORTED
+    ]
+    manifest["unsupported_files"] = unsupported
+    return manifest
+

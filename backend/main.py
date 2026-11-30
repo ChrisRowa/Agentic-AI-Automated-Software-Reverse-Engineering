@@ -10,6 +10,7 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from backend.core.config import settings
 from backend.core.database import init_db, close_db
 from backend.api.routes import router
+from backend.reqeng.router import router as reqeng_router
 
 logger = structlog.get_logger(__name__)
 
@@ -65,7 +66,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Register routes under /api/v1
+# Register routes under /api/v1 (includes Phase 7 reqeng_router via routes.py)
 app.include_router(router, prefix="/api/v1")
 
 

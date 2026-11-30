@@ -12,9 +12,13 @@ import SlicingPage from './pages/analysis/SlicingPage'
 import TracingPage from './pages/analysis/TracingPage'
 import UMLPage from './pages/analysis/UMLPage'
 import VerificationPage from './pages/analysis/VerificationPage'
+import SecurityPage from './pages/analysis/SecurityPage'
+import CodingStandardsPage from './pages/analysis/CodingStandardsPage'
 import AskAIPage from './pages/analysis/AskAIPage'
 import ReportPage from './pages/analysis/ReportPage'
 import ChangeImpactPage from './pages/analysis/ChangeImpactPage'
+import ImportsPage from './pages/analysis/ImportsPage'
+import DocumentsPage from './pages/analysis/DocumentsPage'
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -41,14 +45,18 @@ export default function App() {
             <Route index element={<Navigate to="dashboard" replace />} />
             <Route path="dashboard" element={<DashboardPage />} />
             <Route path="architecture" element={<ArchitecturePage />} />
+            <Route path="imports" element={<ImportsPage />} />
             <Route path="call-graph" element={<CallGraphPage />} />
             <Route path="code" element={<CodeExplorerPage />} />
             <Route path="slicing" element={<SlicingPage />} />
             <Route path="tracing" element={<TracingPage />} />
             <Route path="uml" element={<UMLPage />} />
             <Route path="verification" element={<VerificationPage />} />
+            <Route path="security" element={<SecurityPage />} />
+            <Route path="standards" element={<CodingStandardsPage />} />
             <Route path="ask" element={<AskAIPage />} />
             <Route path="report" element={<ReportPage />} />
+            <Route path="documents" element={<DocumentsPage />} />
             <Route path="impact" element={<ChangeImpactPage />} />
           </Route>
           <Route path="*" element={<Navigate to="/" replace />} />

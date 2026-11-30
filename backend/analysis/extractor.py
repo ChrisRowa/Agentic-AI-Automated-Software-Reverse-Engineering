@@ -58,6 +58,8 @@ def validate_and_extract(
     workspace.mkdir(parents=True, exist_ok=True)
 
     extraction_path = workspace / "source"
+    if extraction_path.exists():
+        shutil.rmtree(extraction_path)
     extraction_path.mkdir(parents=True, exist_ok=True)
 
     logger.info("Starting archive validation", archive=str(archive_path))
@@ -67,6 +69,8 @@ def validate_and_extract(
         raise ExtractionError(f"Archive not found: {archive_path}")
 
     size_bytes = archive_path.stat().st_size
+    if size_bytes == 0:
+        raise ExtractionError("Uploaded archive is empty (0 bytes)")
     if size_bytes > settings.max_upload_size_bytes:
         raise ExtractionError(
             f"Archive size {size_bytes} exceeds limit {settings.max_upload_size_bytes}"
@@ -79,20 +83,33 @@ def validate_and_extract(
         members = zf.infolist()
 
         # Check file count
+        if len(members) == 0:
+            raise ExtractionError("ZIP archive is empty (contains no files)")
+
         if len(members) > settings.max_files_in_archive:
             raise ExtractionError(
                 f"Archive contains {len(members)} files, exceeding limit {settings.max_files_in_archive}"
             )
 
         # Validate each member for path traversal
-        for member in members:
-            member_path = Path(member.filename)
+        resolved_base = extraction_path.resolve()
 
-            # Path traversal check: no absolute paths, no ".." components
+        for member in members:
+            # Normalize separators
+            normalized_name = member.filename.replace("\\", "/")
+
+            # Path traversal check: no absolute paths, no drive letters, no colons
+            if normalized_name.startswith("/") or ":" in normalized_name:
+                raise ExtractionError(
+                    f"Path traversal detected: absolute or drive-qualified path {member.filename}"
+                )
+
+            member_path = Path(normalized_name)
             if member_path.is_absolute():
                 raise ExtractionError(
                     f"Path traversal detected: absolute path {member.filename}"
                 )
+
             parts = member_path.parts
             if any(part in ("..", "~") for part in parts):
                 raise ExtractionError(
@@ -108,12 +125,19 @@ def validate_and_extract(
                 )
                 continue
 
-            # Ensure the final path is inside extraction_path
-            target = (extraction_path / member.filename).resolve()
-            if not str(target).startswith(str(extraction_path.resolve())):
-                raise ExtractionError(
-                    f"Path traversal detected after resolve: {member.filename}"
-                )
+            # Ensure the final resolved path is strictly inside extraction_path (prevents sibling-prefix bypass)
+            resolved_target = (extraction_path / member_path).resolve()
+            try:
+                if not resolved_target.is_relative_to(resolved_base):
+                    raise ExtractionError(
+                        f"Path traversal detected after resolve: {member.filename}"
+                    )
+            except AttributeError:
+                # Python < 3.9 fallback
+                if not str(resolved_target).startswith(str(resolved_base) + os.sep) and resolved_target != resolved_base:
+                    raise ExtractionError(
+                        f"Path traversal detected after resolve: {member.filename}"
+                    )
 
         # ── Safe extraction ──────────────────────────────────────────────
         extracted_count = 0
@@ -184,7 +208,6 @@ def is_binary_file(path: Path) -> bool:
 
 def get_file_content_safe(file_path: Path, max_size_bytes: int = 1_000_000) -> Optional[str]:
     """Read file content safely, returning None if binary or too large."""
-    import re
     try:
         if file_path.stat().st_size > max_size_bytes:
             return None
@@ -194,7 +217,3 @@ def get_file_content_safe(file_path: Path, max_size_bytes: int = 1_000_000) -> O
         return content
     except Exception:
         return None
-
-
-# Make Optional available
-from typing import Optional

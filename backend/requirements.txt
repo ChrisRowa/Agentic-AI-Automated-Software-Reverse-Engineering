@@ -49,6 +49,7 @@ pylint==3.3.1
 # Text / document processing
 python-docx==1.1.2
 pypdf==5.0.0
+reportlab>=4.0.0
 markdown==3.7
 
 # Search / retrieval

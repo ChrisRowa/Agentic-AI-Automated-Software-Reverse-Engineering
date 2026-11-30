@@ -1,5 +1,5 @@
-import React, { useState } from 'react'
-import { useOutletContext } from 'react-router-dom'
+import React, { useState, useEffect } from 'react'
+import { useOutletContext, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Code2, ChevronRight, Loader2, FileCode, Search } from 'lucide-react'
 import { getFiles, getFileContent } from '../../api/client'
@@ -14,8 +14,12 @@ const LANG_MAP: Record<string, string> = {
 
 export default function CodeExplorerPage() {
   const project = useOutletContext<Project>()
+  const [searchParams] = useSearchParams()
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null)
   const [search, setSearch] = useState('')
+
+  const fileParam = searchParams.get('file')
+  const lineParam = searchParams.get('line')
 
   const { data: files = [] } = useQuery({
     queryKey: ['files', project.id],
@@ -23,11 +27,45 @@ export default function CodeExplorerPage() {
     enabled: ['COMPLETED', 'PARTIAL'].includes(project.status),
   })
 
+  // Auto-select file if specified in query params (e.g. from Call Graph)
+  useEffect(() => {
+    if (fileParam && Array.isArray(files) && files.length > 0) {
+      const normTarget = fileParam.replace(/\\/g, '/').toLowerCase()
+      const targetBase = normTarget.split('/').pop() || ''
+      const match = files.find((f: any) => {
+        const normPath = (f.relative_path || '').replace(/\\/g, '/').toLowerCase()
+        const fileBase = normPath.split('/').pop() || ''
+        return (
+          normPath === normTarget ||
+          normPath.endsWith('/' + normTarget) ||
+          normTarget.endsWith('/' + normPath) ||
+          (targetBase && fileBase === targetBase)
+        )
+      })
+      if (match) {
+        setSelectedFileId(match.id)
+      }
+    }
+  }, [fileParam, files])
+
   const { data: fileContent, isLoading: contentLoading } = useQuery({
     queryKey: ['file-content', project.id, selectedFileId],
     queryFn: () => getFileContent(project.id, selectedFileId!),
     enabled: !!selectedFileId,
   })
+
+  // Auto-scroll to target line if specified
+  useEffect(() => {
+    if (lineParam && fileContent) {
+      const timer = setTimeout(() => {
+        const el = document.getElementById('target-code-line')
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        }
+      }, 120)
+      return () => clearTimeout(timer)
+    }
+  }, [lineParam, fileContent])
 
   const filtered = files.filter((f: any) =>
     !search || f.relative_path.toLowerCase().includes(search.toLowerCase())
@@ -91,19 +129,41 @@ export default function CodeExplorerPage() {
             </div>
           ) : fileContent ? (
             <div className="flex flex-col h-full overflow-hidden">
-              <div className="px-4 py-2 border-b border-surface-700/50 flex items-center gap-2">
-                <FileCode size={13} className="text-brand-400" />
-                <span className="text-xs font-mono text-slate-300">{fileContent.relative_path}</span>
-                <span className="tag ml-auto">{fileContent.language}</span>
-                <span className="text-xs text-slate-500">{fileContent.lines} lines</span>
+              <div className="px-4 py-2 border-b border-surface-700/50 flex items-center justify-between bg-surface-900/60">
+                <div className="flex items-center gap-2 overflow-hidden">
+                  <FileCode size={14} className="text-brand-400 flex-shrink-0" />
+                  <span className="text-xs font-mono text-slate-200 truncate">{fileContent.relative_path}</span>
+                  {lineParam && (
+                    <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-brand-500/20 text-brand-300 border border-brand-500/30 flex-shrink-0">
+                      Line {lineParam}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 flex-shrink-0">
+                  <span className="tag text-[10px]">{fileContent.language}</span>
+                  <span className="text-xs text-slate-500">{fileContent.lines} lines</span>
+                </div>
               </div>
               <div className="flex-1 overflow-auto">
                 <SyntaxHighlighter
                   language={LANG_MAP[fileContent.language] || 'text'}
                   style={atomOneDark}
                   showLineNumbers
-                  lineNumberStyle={{ color: '#475569', fontSize: '11px' }}
-                  customStyle={{ background: '#0f172a', margin: 0, fontSize: '12px', height: '100%' }}
+                  wrapLines={true}
+                  lineProps={(lineNumber: number) => {
+                    const isTarget = !!lineParam && lineNumber === parseInt(lineParam, 10)
+                    return {
+                      id: isTarget ? 'target-code-line' : undefined,
+                      style: {
+                        display: 'block',
+                        backgroundColor: isTarget ? 'rgba(99, 102, 241, 0.25)' : undefined,
+                        borderLeft: isTarget ? '3px solid #818cf8' : '3px solid transparent',
+                        paddingLeft: '6px',
+                      },
+                    }
+                  }}
+                  lineNumberStyle={{ color: '#475569', fontSize: '11px', minWidth: '2.5em' }}
+                  customStyle={{ background: '#0f172a', margin: 0, fontSize: '12px', minHeight: '100%' }}
                 >
                   {fileContent.content}
                 </SyntaxHighlighter>

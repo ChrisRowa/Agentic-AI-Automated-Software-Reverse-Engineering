@@ -1,6 +1,10 @@
 import axios from 'axios'
 
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000/api/v1'
+const API_BASE = import.meta.env.VITE_API_URL || (
+  typeof window !== 'undefined' && window.location.port === '5173'
+    ? '/api/v1'
+    : 'http://127.0.0.1:8000/api/v1'
+)
 
 export const api = axios.create({
   baseURL: API_BASE,
@@ -16,452 +20,618 @@ api.interceptors.response.use(
   }
 )
 
-// Local Fallback Storage when Backend is not connected
-const STORAGE_KEY = 'reverse_ai_local_projects'
-
-const getLocalProjects = (): any[] => {
+// Clean up any obsolete mock storage from previous versions
+if (typeof window !== 'undefined') {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY)
-    if (raw) return JSON.parse(raw)
-  } catch (e) {}
-  const defaultProjects = [
-    {
-      id: 'demo-auth-app',
-      name: 'AuthService & Banking API',
-      description: 'Sample authentication and banking service repository',
-      status: 'COMPLETED',
-      created_at: new Date(Date.now() - 3600000).toISOString(),
-      original_filename: 'auth_app.zip',
-      archive_size_bytes: 48520,
-      file_count: 14,
-      primary_language: 'Python',
-      detected_languages: { Python: 12, SQL: 2 },
-      detected_frameworks: ['FastAPI', 'SQLAlchemy'],
-      project_type: 'Web API / Microservice',
-      total_files: 14,
-      total_classes: 8,
-      total_functions: 24,
-      total_modules: 5,
-      total_dependencies: 12,
-      total_api_endpoints: 6,
-      total_lines_of_code: 1480,
-      analysis_progress: 100,
-      git_available: true,
-    }
-  ]
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(defaultProjects))
-  } catch (e) {}
-  return defaultProjects
-}
-
-const saveLocalProjects = (projects: any[]) => {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(projects))
+    localStorage.removeItem('reverse_ai_local_projects')
   } catch (e) {}
 }
 
 // ─── Projects ─────────────────────────────────────────────────────────────
 
 export const createProject = async (name: string, description?: string) => {
-  try {
-    const r = await api.post('/projects', { name, description })
-    return r.data
-  } catch (err) {
-    console.warn('Backend server unavailable. Creating project in local storage mode.')
-    const newProj = {
-      id: 'proj-' + Date.now(),
-      name,
-      description: description || 'Repository reverse engineering analysis',
-      status: 'QUEUED',
-      created_at: new Date().toISOString(),
-      total_files: 0,
-      total_classes: 0,
-      total_functions: 0,
-      total_modules: 0,
-      total_dependencies: 0,
-      total_api_endpoints: 0,
-      total_lines_of_code: 0,
-      analysis_progress: 0,
-      git_available: false,
-    }
-    const projects = getLocalProjects()
-    projects.unshift(newProj)
-    saveLocalProjects(projects)
-    return newProj
-  }
+  const r = await api.post('/projects', { name, description })
+  return r.data
 }
 
 export const listProjects = async (skip = 0, limit = 20) => {
-  try {
-    const r = await api.get('/projects', { params: { skip, limit } })
-    return r.data
-  } catch (err) {
-    const local = getLocalProjects()
-    return { projects: local, total: local.length }
-  }
+  const r = await api.get('/projects', { params: { skip, limit } })
+  return r.data
 }
 
 export const getProject = async (id: string) => {
-  try {
-    const r = await api.get(`/projects/${id}`)
-    return r.data
-  } catch (err) {
-    const local = getLocalProjects()
-    const found = local.find(p => p.id === id)
-    if (found) return found
-    return {
-      id,
-      name: 'Project Analysis',
-      status: 'COMPLETED',
-      created_at: new Date().toISOString(),
-      total_files: 14,
-      total_classes: 8,
-      total_functions: 24,
-      total_modules: 5,
-      total_dependencies: 12,
-      total_api_endpoints: 6,
-      total_lines_of_code: 1480,
-      analysis_progress: 100,
-      primary_language: 'Python',
-      detected_frameworks: ['FastAPI', 'SQLAlchemy'],
-      git_available: true,
-    }
-  }
+  const r = await api.get(`/projects/${id}`)
+  return r.data
 }
 
 export const deleteProject = async (id: string) => {
-  try {
-    const r = await api.delete(`/projects/${id}`)
-    return r.data
-  } catch (err) {
-    let local = getLocalProjects()
-    local = local.filter(p => p.id !== id)
-    saveLocalProjects(local)
-    return { status: 'deleted' }
-  }
+  const r = await api.delete(`/projects/${id}`)
+  return r.data
 }
 
-// ─── Upload ───────────────────────────────────────────────────────────────
+// ─── Upload (ZIP, Files, or Folder) ───────────────────────────────────────
 
 export const uploadRepository = async (
   projectId: string,
-  file: File,
-  onProgress?: (pct: number) => void
+  input: File | File[],
+  onProgress?: (pct: number) => void,
+  relativePaths?: string[]
 ) => {
-  try {
-    const formData = new FormData()
-    formData.append('file', file)
-    const r = await api.post(`/projects/${projectId}/upload`, formData, {
-      headers: { 'Content-Type': 'multipart/form-data' },
-      onUploadProgress: (e) => {
-        if (onProgress && e.total) {
-          onProgress(Math.round((e.loaded / e.total) * 100))
-        }
-      },
-    })
-    return r.data
-  } catch (err) {
-    console.warn('Backend server unavailable. Processing upload in local mode.')
-    for (let p = 25; p <= 100; p += 25) {
-      if (onProgress) onProgress(p)
-      await new Promise(r => setTimeout(r, 120))
+  const formData = new FormData()
+
+  if (Array.isArray(input)) {
+    if (input.length === 1 && input[0].name.toLowerCase().endsWith('.zip')) {
+      formData.append('file', input[0])
+    } else {
+      input.forEach((f, idx) => {
+        formData.append('files', f)
+        const rel = relativePaths?.[idx] || (f as any).webkitRelativePath || f.name
+        formData.append('paths', rel)
+      })
     }
-    const local = getLocalProjects()
-    const proj = local.find(p => p.id === projectId)
-    if (proj) {
-      proj.original_filename = file.name
-      proj.archive_size_bytes = file.size
-      proj.status = 'COMPLETED'
-      proj.analysis_progress = 100
-      proj.primary_language = 'Python'
-      proj.total_files = 14
-      proj.total_classes = 8
-      proj.total_functions = 24
-      proj.total_modules = 5
-      proj.total_dependencies = 12
-      proj.total_api_endpoints = 6
-      proj.total_lines_of_code = 1480
-      proj.detected_frameworks = ['FastAPI', 'SQLAlchemy']
-      saveLocalProjects(local)
+  } else {
+    if (input.name.toLowerCase().endsWith('.zip')) {
+      formData.append('file', input)
+    } else {
+      formData.append('files', input)
+      const rel = (input as any).webkitRelativePath || input.name
+      formData.append('paths', rel)
     }
-    return { status: 'uploaded', project_id: projectId }
   }
+
+  const r = await api.post(`/projects/${projectId}/upload`, formData, {
+    headers: { 'Content-Type': undefined },
+    onUploadProgress: (e) => {
+      if (onProgress && e.total) {
+        onProgress(Math.round((e.loaded / e.total) * 100))
+      }
+    },
+  })
+  return r.data
 }
 
 // ─── Analysis & Status ────────────────────────────────────────────────────
 
 export const getStatus = async (id: string) => {
-  try {
-    const r = await api.get(`/projects/${id}/status`)
-    return r.data
-  } catch (err) {
-    return { status: 'COMPLETED', progress: 100 }
-  }
+  const r = await api.get(`/projects/${id}/status`)
+  return r.data
 }
 
 export const getOverview = async (id: string) => {
-  try {
-    const r = await api.get(`/projects/${id}/overview`)
-    return r.data
-  } catch (err) {
-    return {
-      summary: "AuthService and Banking API service implementing token-based authentication, user account management, and PostgreSQL database connections.",
-      architecture_type: "Layered MVC Architecture",
-      primary_language: "Python",
-      frameworks: ["FastAPI", "SQLAlchemy", "Pydantic"],
-      modules: [
-        { name: "Auth", files_count: 4, desc: "JWT token issue & credential validation" },
-        { name: "Accounts", files_count: 5, desc: "Bank accounts & transaction management" },
-        { name: "Database", files_count: 3, desc: "Connection pooling & session handling" }
-      ]
-    }
-  }
+  const r = await api.get(`/projects/${id}/overview`)
+  return r.data
 }
 
 // ─── Files ───────────────────────────────────────────────────────────────
 
 export const getFiles = async (id: string, params?: Record<string, unknown>) => {
-  try {
-    const r = await api.get(`/projects/${id}/files`, { params })
-    return r.data
-  } catch (err) {
-    return {
-      files: [
-        { id: 'f1', path: 'services/auth_service.py', language: 'python', lines: 142, size_bytes: 4200 },
-        { id: 'f2', path: 'controllers/auth_controller.py', language: 'python', lines: 88, size_bytes: 2800 },
-        { id: 'f3', path: 'models/user.py', language: 'python', lines: 64, size_bytes: 1900 },
-        { id: 'f4', path: 'db/connection.py', language: 'python', lines: 52, size_bytes: 1600 },
-        { id: 'f5', path: 'services/account_service.py', language: 'python', lines: 110, size_bytes: 3500 },
-      ]
-    }
-  }
+  const r = await api.get(`/projects/${id}/files`, { params })
+  return r.data
 }
 
 export const getFileContent = async (projectId: string, fileId: string) => {
-  try {
-    const r = await api.get(`/projects/${projectId}/files/${fileId}/content`)
-    return r.data
-  } catch (err) {
-    return {
-      path: 'services/auth_service.py',
-      content: `import jwt\nfrom datetime import datetime, timedelta\n\nclass AuthService:\n    def __init__(self, db_conn):\n        self.db = db_conn\n\n    def authenticate_user(self, username, password):\n        user = self.db.find_user(username)\n        if user and user.verify_password(password):\n            return self.generate_token(user)\n        raise Exception("Invalid credentials")\n\n    def generate_token(self, user):\n        payload = {"sub": user.id, "exp": datetime.utcnow() + timedelta(hours=24)}\n        return jwt.encode(payload, "SECRET_KEY", algorithm="HS256")\n`
-    }
-  }
+  const r = await api.get(`/projects/${projectId}/files/${fileId}/content`)
+  return r.data
 }
 
 // ─── Graphs ──────────────────────────────────────────────────────────────
 
 export const getGraph = async (id: string, params?: Record<string, unknown>) => {
-  try {
-    const r = await api.get(`/projects/${id}/graph`, { params })
-    return r.data
-  } catch (err) {
-    return {
-      nodes: [
-        { id: 'n1', label: 'AuthService', type: 'class', module: 'services' },
-        { id: 'n2', label: 'AuthController', type: 'controller', module: 'controllers' },
-        { id: 'n3', label: 'UserRepository', type: 'class', module: 'models' },
-        { id: 'n4', label: 'DatabaseConnection', type: 'database', module: 'db' },
-      ],
-      edges: [
-        { source: 'n2', target: 'n1', label: 'CALLS' },
-        { source: 'n1', target: 'n3', label: 'USES' },
-        { source: 'n3', target: 'n4', label: 'ACCESSES' },
-      ]
-    }
-  }
+  const r = await api.get(`/projects/${id}/graph`, { params })
+  return r.data
 }
 
-export const getCallGraph = async (id: string) => {
-  try {
-    const r = await api.get(`/projects/${id}/call-graph`)
-    return r.data
-  } catch (err) {
-    return {
-      nodes: [
-        { id: 'c1', label: 'login()', name: 'login()', node_type: 'FUNCTION', file_path: 'controllers/auth_controller.py', line_start: 12 },
-        { id: 'c2', label: 'authenticate_user()', name: 'authenticate_user()', node_type: 'METHOD', file_path: 'services/auth_service.py', line_start: 24 },
-        { id: 'c3', label: 'find_user()', name: 'find_user()', node_type: 'METHOD', file_path: 'models/user.py', line_start: 18 },
-        { id: 'c4', label: 'execute_query()', name: 'execute_query()', node_type: 'METHOD', file_path: 'db/connection.py', line_start: 30 },
-      ],
-      edges: [
-        { id: 'e1', source_id: 'c1', target_id: 'c2', source: 'c1', target: 'c2', relationship_type: 'CALLS' },
-        { id: 'e2', source_id: 'c2', target_id: 'c3', source: 'c2', target: 'c3', relationship_type: 'CALLS' },
-        { id: 'e3', source_id: 'c3', target_id: 'c4', source: 'c3', target: 'c4', relationship_type: 'CALLS' },
-      ],
-      total_nodes: 4,
-      total_edges: 3,
-    }
-  }
+export const getGraphNode = async (id: string, nodeId: string) => {
+  const r = await api.get(`/projects/${id}/graph/nodes/${encodeURIComponent(nodeId)}`)
+  return r.data
+}
+
+export const getGraphNeighborhood = async (id: string, nodeId: string, depth = 1, types?: string) => {
+  const r = await api.get(`/projects/${id}/graph/neighborhood`, {
+    params: { node_id: nodeId, depth, types },
+  })
+  return r.data
+}
+
+export const searchGraph = async (id: string, q: string, params?: Record<string, unknown>) => {
+  const r = await api.get(`/projects/${id}/graph/search`, {
+    params: { q, ...params },
+  })
+  return r.data
+}
+
+export const getUnresolvedCalls = async (id: string) => {
+  const r = await api.get(`/projects/${id}/graph/unresolved`)
+  return r.data
+}
+
+export const validateGraph = async (id: string) => {
+  const r = await api.get(`/projects/${id}/graph/validate`)
+  return r.data
+}
+
+export const getCallGraph = async (id: string, params?: Record<string, unknown>) => {
+  const r = await api.get(`/projects/${id}/call-graph`, { params })
+  return r.data
 }
 
 export const getDependencies = async (id: string) => {
-  try {
-    const r = await api.get(`/projects/${id}/dependencies`)
-    return r.data
-  } catch (err) {
-    return {
-      nodes: [
-        { id: 'd1', label: 'auth_controller.py' },
-        { id: 'd2', label: 'auth_service.py' },
-        { id: 'd3', label: 'connection.py' },
-      ],
-      edges: [
-        { source: 'd1', target: 'd2', type: 'IMPORTS' },
-        { source: 'd2', target: 'd3', type: 'IMPORTS' },
-      ]
-    }
-  }
+  const r = await api.get(`/projects/${id}/dependencies`)
+  return r.data
 }
 
 // ─── AI Features ─────────────────────────────────────────────────────────
 
 export const askQuestion = async (id: string, question: string, contextLimit = 10) => {
-  try {
-    const r = await api.post(`/projects/${id}/ask`, { question, context_limit: contextLimit })
-    return r.data
-  } catch (err) {
-    return {
-      answer: `Authentication is processed through \`AuthService.authenticate_user()\` located in \`services/auth_service.py:L24-41\`. When a login request is received by \`AuthController.login()\`, credentials are verified against the user database repository, issuing a signed JWT token upon validation.`,
-      evidence: [
-        { file: 'services/auth_service.py', lines: '24-41', type: 'CALL' },
-        { file: 'controllers/auth_controller.py', lines: '12-28', type: 'HTTP_POST' }
-      ],
-      confidence: 0.96,
-      verification_status: 'verified'
-    }
-  }
+  const r = await api.post(`/projects/${id}/ask`, { question, context_limit: contextLimit })
+  return r.data
 }
 
 export const createSlice = async (id: string, criterion: string, sliceType = 'forward') => {
-  try {
-    const r = await api.post(`/projects/${id}/slice`, { criterion, slice_type: sliceType })
-    return r.data
-  } catch (err) {
-    return {
-      criterion,
-      slice_type: sliceType,
-      statements: [
-        { file: 'controllers/auth_controller.py', line: 14, code: 'user = auth_service.authenticate_user(creds)' },
-        { file: 'services/auth_service.py', line: 26, code: 'user_record = db.find_user(username)' },
-        { file: 'models/user.py', line: 20, code: 'return self.db.query("SELECT * FROM users WHERE...")' }
-      ]
-    }
-  }
+  const r = await api.post(`/projects/${id}/slice`, { criterion, slice_type: sliceType })
+  return r.data
 }
 
 export const createTrace = async (id: string, source: string, sourceType = 'code', direction = 'forward') => {
-  try {
-    const r = await api.post(`/projects/${id}/trace`, { source, source_type: sourceType, direction })
-    return r.data
-  } catch (err) {
-    return {
-      source,
-      path: [
-        { name: 'login_route', type: 'API' },
-        { name: 'AuthController.login', type: 'Controller' },
-        { name: 'AuthService.authenticate_user', type: 'Service' },
-        { name: 'Database.query', type: 'DB' }
-      ]
-    }
-  }
+  const r = await api.post(`/projects/${id}/trace`, { source, source_type: sourceType, direction })
+  return r.data
 }
 
 export const impactAnalysis = async (id: string, entity: string, entityType = 'function') => {
-  try {
-    const r = await api.post(`/projects/${id}/impact-analysis`, { entity, entity_type: entityType })
-    return r.data
-  } catch (err) {
-    return {
-      target_entity: entity,
-      affected_components: [
-        { name: 'AuthController.login', impact: 'DIRECT_CALLER', risk: 'HIGH' },
-        { name: 'AccountController.get_balance', impact: 'INDIRECT_DEPENDENT', risk: 'MEDIUM' }
-      ]
-    }
-  }
+  const r = await api.post(`/projects/${id}/impact-analysis`, { entity, entity_type: entityType })
+  return r.data
 }
 
 // ─── Generation ──────────────────────────────────────────────────────────
 
 export const generateUML = async (id: string, diagramType: string, scope?: string) => {
-  try {
-    const r = await api.post(`/projects/${id}/uml`, { diagram_type: diagramType, scope })
-    return r.data
-  } catch (err) {
-    return {
-      diagram_type: diagramType,
-      mermaid: `classDiagram\n    class AuthController {\n        +login()\n        +logout()\n    }\n    class AuthService {\n        +authenticate_user()\n        +generate_token()\n    }\n    AuthController --> AuthService`
-    }
-  }
+  const r = await api.post(`/projects/${id}/uml`, { diagram_type: diagramType, scope })
+  return r.data
 }
 
 export const generateDocs = async (id: string, docType: string, scope?: string) => {
-  try {
-    const r = await api.post(`/projects/${id}/documentation`, { doc_type: docType, scope })
-    return r.data
-  } catch (err) {
-    return {
-      doc_type: docType,
-      content: `# ${docType.toUpperCase()} Documentation\n\n## Overview\nThis service manages authentication and user authorization using token-based security.\n`
-    }
-  }
+  const r = await api.post(`/projects/${id}/documentation`, { doc_type: docType, scope })
+  return r.data
 }
 
 export const getReport = async (id: string, format = 'json') => {
-  try {
-    const r = await api.get(`/projects/${id}/report`, { params: { format } })
-    return r.data
-  } catch (err) {
-    return {
-      title: "System Reconstruction Report",
-      generated_at: new Date().toISOString(),
-      executive_summary: "Automated analysis completed with full AST, dependency, and call graph extraction.",
-      total_files: 14,
-      total_classes: 8,
-      total_functions: 24,
-      verification_coverage: "100%"
-    }
-  }
+  const r = await api.get(`/projects/${id}/report`, { params: { format } })
+  return r.data
 }
 
 // ─── Verification ─────────────────────────────────────────────────────────
 
 export const getEvidence = async (id: string) => {
-  try {
-    const r = await api.get(`/projects/${id}/evidence`)
-    return r.data
-  } catch (err) {
-    return {
-      claims: [
-        { id: 'cl1', claim: 'AuthService validates credentials via database query', status: 'verified', confidence: 0.96 },
-        { id: 'cl2', claim: 'User token expires in 24 hours', status: 'verified', confidence: 0.98 }
-      ]
-    }
-  }
+  const r = await api.get(`/projects/${id}/evidence`)
+  return r.data
 }
 
 export const getVerification = async (id: string) => {
-  try {
-    const r = await api.get(`/projects/${id}/verification`)
-    return r.data
-  } catch (err) {
-    return {
-      summary: { verified: 18, inferred: 4, uncertain: 1, unsupported: 0 },
-      overall_confidence: 0.95
-    }
-  }
+  const r = await api.get(`/projects/${id}/verification`)
+  return r.data
+}
+
+// ─── Security & Coding Standards ──────────────────────────────────────────
+
+export const getSecurityAnalysis = async (projectId: string) => {
+  const r = await api.get(`/projects/${projectId}/security`)
+  return r.data
+}
+
+export const getCodingStandards = async (projectId: string, language?: string) => {
+  const params = language ? { language } : {}
+  const r = await api.get(`/projects/${projectId}/coding-standards`, { params })
+  return r.data
+}
+
+export const getVerificationReport = async (
+  projectId: string,
+  params?: { profile?: string; language?: string; category?: string }
+) => {
+  const r = await api.get(`/projects/${projectId}/verification-report`, { params })
+  return r.data
+}
+
+export const getDependenciesList = async (projectId: string) => {
+  const r = await api.get(`/projects/${projectId}/dependencies-list`)
+  return r.data
+}
+
+export const getApiEndpoints = async (projectId: string) => {
+  const r = await api.get(`/projects/${projectId}/apis`)
+  return r.data
 }
 
 // ─── Health ───────────────────────────────────────────────────────────────
 
 export const healthCheck = async () => {
-  try {
-    const r = await api.get('/health')
-    return r.data
-  } catch (err) {
-    return { status: 'healthy', mode: 'local-fallback' }
+  const r = await api.get('/health')
+  return r.data
+}
+
+// ─── Phase 5: Code Explorer & SysML ───────────────────────────────────────
+
+export const getFileTree = async (projectId: string) => {
+  const r = await api.get(`/projects/${projectId}/file-tree`)
+  return r.data
+}
+
+export const getFileSymbols = async (projectId: string, fileId: string) => {
+  const r = await api.get(`/projects/${projectId}/files/${fileId}/symbols`)
+  return r.data
+}
+
+export const getSymbolContext = async (projectId: string, symbolId: string) => {
+  const r = await api.get(`/projects/${projectId}/symbols/${encodeURIComponent(symbolId)}/context`)
+  return r.data
+}
+
+export const getSysMLModel = async (projectId: string) => {
+  const r = await api.get(`/projects/${projectId}/sysml/model`)
+  return r.data
+}
+
+export const getSysMLDiagram = async (projectId: string, category: string, scope?: string) => {
+  const params = scope ? { scope } : {}
+  const r = await api.get(`/projects/${projectId}/sysml/diagram/${category}`, { params })
+  return r.data
+}
+
+export const getSysMLValidation = async (projectId: string) => {
+  const r = await api.get(`/projects/${projectId}/sysml/validate`)
+  return r.data
+}
+
+export const getTraceabilityMatrix = async (projectId: string) => {
+  const r = await api.get(`/projects/${projectId}/traceability/matrix`)
+  return r.data
+}
+
+// ─── Import Detection & Analysis ──────────────────────────────────────────
+
+export interface ImportRecord {
+  id?: string
+  source_file: string
+  module_name: string
+  imported_module?: string
+  symbol_name?: string | null
+  imported_symbol?: string | null
+  import_type: string
+  alias?: string | null
+  line_number?: number | null
+  category: 'INTERNAL' | 'EXTERNAL' | 'STANDARD_LIBRARY' | 'UNRESOLVED' | string
+  dependency_category?: string
+  target_file?: string | null
+  resolved_target?: string | null
+  is_type_only?: boolean
+}
+
+export interface ImportSummary {
+  total_imports: number
+  unique_modules: number
+  internal_imports: number
+  external_imports: number
+  stdlib_imports: number
+  unresolved_imports: number
+  files_with_imports: number
+  top_imported_modules?: Array<{ module: string; count: number }>
+  language_breakdown?: Record<string, number>
+}
+
+export interface ImportGraphNode {
+  id: string
+  label: string
+  node_type: string
+  file_path?: string | null
+  category?: string
+  details?: Record<string, any>
+}
+
+export interface ImportGraphEdge {
+  id?: string
+  source: string
+  target: string
+  source_id?: string
+  target_id?: string
+  edge_type: 'IMPORTS' | 'DEPENDS_ON' | string
+  relationship_type?: string
+  line_number?: number | null
+  symbol?: string | null
+  category?: string
+  symbols?: string[]
+}
+
+export interface ImportAnalysisResponse {
+  project_id?: string
+  status?: string
+  summary: ImportSummary
+  imports: ImportRecord[]
+  graph?: {
+    nodes: ImportGraphNode[]
+    edges: ImportGraphEdge[]
+  } | null
+}
+
+export const getProjectImports = async (
+  projectId: string,
+  params?: {
+    category?: string
+    import_type?: string
+    file?: string
+    module?: string
+    limit?: number
+  }
+): Promise<ImportAnalysisResponse> => {
+  const r = await api.get(`/projects/${projectId}/imports`, { params })
+  return r.data
+}
+
+// ─── Phase 6: SDLC Modes ──────────────────────────────────────────────────
+
+export interface SDLCModeInfo {
+  id: string
+  label: string
+  short_desc: string
+  description: string
+  icon: string
+  primary_focus: string[]
+  primary_pages: string[]
+  category_weights: Record<string, number>
+}
+
+export interface ModeKPI {
+  key: string
+  label: string
+  value: any
+  unit?: string | null
+  status: 'healthy' | 'warning' | 'critical' | 'info'
+  description: string
+}
+
+export interface PrioritizedFinding {
+  rule_id: string
+  rule_name: string
+  category: string
+  language: string
+  original_severity: string
+  original_confidence?: string
+  mode?: string
+  mode_priority: string
+  mode_priority_score?: number
+  mode_weight_score: number
+  mode_priority_rank?: number
+  priority_explanation?: string
+  priority_factors?: Record<string, any>
+  file: string
+  line_start: number
+  line_end?: number | null
+  evidence: string
+  explanation: string
+  why_it_matters: string
+  recommendation: string
+  confidence: string
+  is_misra_inspired: boolean
+  tool_support: string
+}
+
+export interface ModeRecommendation {
+  id: string
+  recommendation_id?: string
+  title: string
+  mode: string
+  category: string
+  priority: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW'
+  reason: string
+  supporting_evidence: string[]
+  evidence?: string[]
+  affected_files: string[]
+  file_paths?: string[]
+  line_numbers?: number[]
+  affected_nodes: string[]
+  graph_node_ids?: string[]
+  finding_ids?: string[]
+  actionable_next_step: string
+  confidence: string
+  target_page?: string | null
+  limitations?: string | null
+}
+
+export interface SDLCAnalysisResponse {
+  project_id: string
+  mode: string
+  mode_info: SDLCModeInfo
+  kpis: ModeKPI[]
+  summary: string
+  prioritized_findings: PrioritizedFinding[]
+  recommendations: ModeRecommendation[]
+  recommended_workflow: string[]
+  total_findings: number
+  critical_findings_count: number
+  high_findings_count: number
+  medium_findings_count: number
+  low_findings_count: number
+  generated_at: string
+}
+
+export interface SDLCModesListResponse {
+  current_mode: string
+  modes: SDLCModeInfo[]
+}
+
+export const getSDLCModes = async (projectId: string): Promise<SDLCModesListResponse> => {
+  const r = await api.get(`/projects/${projectId}/sdlc/modes`)
+  return r.data
+}
+
+export const getSDLCAnalysis = async (
+  projectId: string,
+  mode?: string
+): Promise<SDLCAnalysisResponse> => {
+  const params = mode ? { mode } : {}
+  const r = await api.get(`/projects/${projectId}/sdlc/analysis`, { params })
+  return r.data
+}
+
+export const setProjectSDLCMode = async (
+  projectId: string,
+  mode: string
+): Promise<{ status: string; current_mode: string }> => {
+  const r = await api.post(`/projects/${projectId}/sdlc/mode`, { mode })
+  return r.data
+}
+
+// ─── Phase 7: Document Generation ──────────────────────────────────────────
+
+export interface DocumentTypeInfo {
+  type_id: string
+  label: string
+  description: string
+  sections: string[]
+  supported_formats: string[]
+}
+
+export interface DocumentTypesResponse {
+  document_types: DocumentTypeInfo[]
+}
+
+export interface DocumentSummary {
+  id: string
+  project_id: string
+  document_type: string
+  version: number
+  title?: string
+  status: string
+  format: string
+  requirement_count: number
+  generation_status?: string
+  validation_warnings?: string[]
+  created_at: string
+  updated_at?: string
+}
+
+export interface DocumentListResponse {
+  documents: DocumentSummary[]
+  total: number
+}
+
+export interface DocumentDetailResponse extends DocumentSummary {
+  content?: string
+  file_path?: string
+  error_log?: string
+  evidence_refs?: Array<{
+    req_id: string
+    origin: string
+    files: Array<{ file: string; line_start?: number; line_end?: number }>
+  }>
+  generation_config?: {
+    audience: string
+    detail_level: string
+    format: string
+    include_evidence: boolean
   }
 }
+
+export interface GenerateDocumentPayload {
+  document_type: string
+  config?: {
+    audience?: 'technical' | 'management' | 'stakeholder' | 'developer' | 'executive'
+    detail_level?: 'summary' | 'standard' | 'detailed' | 'comprehensive' | 'brief'
+    format?: 'markdown' | 'json' | 'docx' | 'pdf'
+    include_evidence?: boolean
+  }
+}
+
+export interface GenerateMultipleDocumentsPayload {
+  document_types: string[]
+  config?: {
+    audience?: 'technical' | 'management' | 'stakeholder' | 'developer' | 'executive'
+    detail_level?: 'summary' | 'standard' | 'detailed' | 'comprehensive' | 'brief'
+    format?: 'markdown' | 'json' | 'docx' | 'pdf'
+    include_evidence?: boolean
+  }
+}
+
+export const listDocumentTypes = async (projectId: string): Promise<DocumentTypesResponse> => {
+  const r = await api.get(`/projects/${projectId}/documents/types`)
+  return r.data
+}
+
+export const listDocuments = async (
+  projectId: string,
+  docType?: string
+): Promise<DocumentListResponse> => {
+  const params = docType ? { doc_type: docType } : {}
+  const r = await api.get(`/projects/${projectId}/documents`, { params })
+  return r.data
+}
+
+export const generateDocument = async (
+  projectId: string,
+  payload: GenerateDocumentPayload
+): Promise<DocumentSummary> => {
+  const r = await api.post(`/projects/${projectId}/documents/generate`, payload)
+  return r.data
+}
+
+export const generateMultipleDocuments = async (
+  projectId: string,
+  payload: GenerateMultipleDocumentsPayload
+): Promise<{ generated: DocumentSummary[]; total: number }> => {
+  const r = await api.post(`/projects/${projectId}/documents/generate-multiple`, payload)
+  return r.data
+}
+
+export const getDocument = async (
+  projectId: string,
+  docId: string
+): Promise<DocumentDetailResponse> => {
+  const r = await api.get(`/projects/${projectId}/documents/${docId}`)
+  return r.data
+}
+
+export const getDocumentPreview = async (
+  projectId: string,
+  docId: string
+): Promise<{ content: string; document_type: string; version: number }> => {
+  const r = await api.get(`/projects/${projectId}/documents/${docId}/preview`)
+  return r.data
+}
+
+export const regenerateDocument = async (
+  projectId: string,
+  docId: string
+): Promise<DocumentSummary> => {
+  const r = await api.post(`/projects/${projectId}/documents/${docId}/regenerate`)
+  return r.data
+}
+
+export const exportDocumentBlob = async (
+  projectId: string,
+  docId: string,
+  format: 'markdown' | 'json' | 'docx' | 'pdf' = 'markdown'
+): Promise<Blob> => {
+  const r = await api.get(`/projects/${projectId}/documents/${docId}/export`, {
+    params: { format },
+    responseType: 'blob',
+  })
+  return r.data
+}
+
+export const deleteDocument = async (
+  projectId: string,
+  docId: string
+): Promise<{ deleted: boolean; id: string; message: string }> => {
+  const r = await api.delete(`/projects/${projectId}/documents/${docId}`)
+  return r.data
+}
+
+export const clearDocuments = async (
+  projectId: string
+): Promise<{ deleted: boolean; project_id: string; deleted_count: number; message: string }> => {
+  const r = await api.delete(`/projects/${projectId}/documents`)
+  return r.data
+}
+
+
+
 

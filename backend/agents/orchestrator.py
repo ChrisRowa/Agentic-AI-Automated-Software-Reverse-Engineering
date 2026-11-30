@@ -199,7 +199,11 @@ async def reasoning_agent(state: ReverseEngineeringState) -> Dict[str, Any]:
         lines.append(
             "\n*(Deterministic analysis verified from Program Knowledge Graph and AST)*"
         )
-        return {"draft_answer": "\n".join(lines), "reasoning": "Deterministic synthesis"}
+        return {
+            "draft_answer": "\n".join(lines),
+            "reasoning": "Deterministic synthesis",
+            "iteration_count": state.get("iteration_count", 0) + 1,
+        }
 
     # Call LLM with prompt injection protection
     try:
@@ -210,13 +214,21 @@ async def reasoning_agent(state: ReverseEngineeringState) -> Dict[str, Any]:
             call_path=call_path,
             feedback=feedback,
         )
-        return {"draft_answer": answer, "reasoning": "LLM reasoning over grounded evidence"}
+        return {
+            "draft_answer": answer,
+            "reasoning": "LLM reasoning over grounded evidence",
+            "iteration_count": state.get("iteration_count", 0) + 1,
+        }
     except Exception as e:
         logger.warning("LLM reasoning error, falling back to deterministic response", error=str(e))
         fallback = f"**Analysis for '{question}':**\n\nFound {len(evidence)} code references:\n"
         for item in evidence[:8]:
             fallback += f"- `{item.get('file')}:{item.get('line_start')}` — {item.get('content_snippet')}\n"
-        return {"draft_answer": fallback, "reasoning": f"LLM error: {e}"}
+        return {
+            "draft_answer": fallback,
+            "reasoning": f"LLM error: {e}",
+            "iteration_count": state.get("iteration_count", 0) + 1,
+        }
 
 
 async def _invoke_llm_reasoning(
@@ -310,7 +322,7 @@ async def verification_agent(state: ReverseEngineeringState) -> Dict[str, Any]:
 
     unsupported_file_mentions = [w for w in words if w not in evidence_files and not w.endswith(".")]
 
-    if unsupported_file_mentions and state.get("iteration_count", 0) == 0:
+    if unsupported_file_mentions and state.get("iteration_count", 0) <= 1:
         logger.warning("Verification detected unsupported file claim", files=unsupported_file_mentions)
         return {
             "verification_status": "UNCERTAIN",
@@ -370,9 +382,8 @@ async def report_agent(state: ReverseEngineeringState) -> Dict[str, Any]:
 # ─────────────────────────────────────────────────────────────────────────────
 def check_regeneration(state: ReverseEngineeringState) -> str:
     """Decide whether to cycle back to reasoning with verification feedback or proceed to report."""
-    if state.get("regeneration_needed") and state.get("iteration_count", 0) < 1:
+    if state.get("regeneration_needed") and state.get("iteration_count", 0) <= 1:
         logger.info("Routing back to reasoning agent for correction based on verification feedback")
-        state["iteration_count"] = state.get("iteration_count", 0) + 1
         return "reasoning"
     return "report"
 

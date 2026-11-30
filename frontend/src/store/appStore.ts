@@ -25,6 +25,7 @@ export interface Project {
   analysis_progress: number
   error_message?: string
   git_available: boolean
+  current_sdlc_mode?: string
 }
 
 interface AppState {
@@ -34,6 +35,10 @@ interface AppState {
   setProjects: (projects: Project[]) => void
   setCurrentProject: (project: Project | null) => void
   updateProjectStatus: (id: string, updates: Partial<Project>) => void
+
+  // SDLC Mode
+  activeSDLCMode: string
+  setActiveSDLCMode: (mode: string) => void
 
   // UI state
   sidebarCollapsed: boolean
@@ -62,6 +67,8 @@ export const useAppStore = create<AppState>((set) => ({
 
   sidebarCollapsed: false,
   setSidebarCollapsed: (v) => set({ sidebarCollapsed: v }),
+  activeSDLCMode: 'reverse_engineering',
+  setActiveSDLCMode: (mode) => set({ activeSDLCMode: mode }),
   activeView: 'dashboard',
   setActiveView: (view) => set({ activeView: view }),
 

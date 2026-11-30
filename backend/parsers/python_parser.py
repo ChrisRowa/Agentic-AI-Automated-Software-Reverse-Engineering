@@ -5,6 +5,7 @@ docstrings, control flow, data flow hints.
 No code execution — pure static analysis.
 """
 import ast
+import sys
 import structlog
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Tuple
@@ -164,26 +165,37 @@ class PythonASTParser:
         for node in ast.walk(self.tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
+                    imp_type = "ALIASED" if alias.asname else "DIRECT"
                     imports.append({
-                        "type": "import",
+                        "type": imp_type,
                         "module": alias.name,
+                        "name": None,
                         "alias": alias.asname,
-                        "line": node.lineno,
+                        "line": getattr(node, "lineno", 1),
                         "is_stdlib": self._is_stdlib(alias.name),
                         "is_relative": False,
+                        "level": 0,
                     })
             elif isinstance(node, ast.ImportFrom):
                 module = node.module or ""
+                level = getattr(node, "level", 0) or 0
                 for alias in node.names:
+                    if alias.name == "*":
+                        imp_type = "WILDCARD"
+                    elif alias.asname:
+                        imp_type = "ALIASED"
+                    else:
+                        imp_type = "FROM"
+
                     imports.append({
-                        "type": "from_import",
+                        "type": imp_type,
                         "module": module,
                         "name": alias.name,
                         "alias": alias.asname,
-                        "line": node.lineno,
-                        "is_relative": node.level > 0,
-                        "level": node.level,
-                        "is_stdlib": self._is_stdlib(module),
+                        "line": getattr(node, "lineno", 1),
+                        "is_relative": level > 0,
+                        "level": level,
+                        "is_stdlib": self._is_stdlib(module) if level == 0 else False,
                     })
         return imports
 
@@ -256,7 +268,13 @@ class PythonASTParser:
         return False
 
     def _is_stdlib(self, module: str) -> bool:
-        """Rough check if module is from standard library."""
+        """Check if module is from standard library using Python stdlib definitions."""
+        if not module:
+            return False
+        root = module.split(".")[0].strip()
+        stdlib_names = getattr(sys, "stdlib_module_names", None)
+        if stdlib_names and root in stdlib_names:
+            return True
         stdlib_prefixes = {
             "os", "sys", "re", "json", "math", "datetime", "collections",
             "itertools", "functools", "pathlib", "typing", "abc", "io",
@@ -266,8 +284,9 @@ class PythonASTParser:
             "copy", "pprint", "string", "textwrap", "uuid", "warnings",
             "inspect", "importlib", "pkgutil", "platform", "shutil",
             "tempfile", "traceback", "types", "weakref", "gc", "dis",
+            "sqlite3", "csv", "xml", "html", "base64", "random", "queue",
+            "hashlib", "argparse", "zoneinfo", "venv", "zipfile", "tarfile",
         }
-        root = module.split(".")[0] if module else ""
         return root in stdlib_prefixes
 
     def _estimate_complexity(self, node: ast.FunctionDef) -> str:

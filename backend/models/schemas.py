@@ -1,7 +1,7 @@
 """
 Pydantic schemas for API request/response validation.
 """
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ConfigDict
 from typing import Optional, List, Dict, Any
 from datetime import datetime
 from enum import Enum
@@ -70,9 +70,9 @@ class ProjectResponse(BaseModel):
     analysis_progress: float = 0.0
     error_message: Optional[str] = None
     git_available: bool = False
+    current_sdlc_mode: Optional[str] = "reverse_engineering"
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class ProjectList(BaseModel):
@@ -99,8 +99,7 @@ class FileResponse(BaseModel):
     module_name: Optional[str] = None
     ai_summary: Optional[str] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class FileTreeNode(BaseModel):
@@ -129,28 +128,33 @@ class GraphNodeResponse(BaseModel):
     file_path: Optional[str] = None
     line_start: Optional[int] = None
     line_end: Optional[int] = None
+    category: Optional[str] = None
     properties: Optional[Dict[str, Any]] = None
     ai_summary: Optional[str] = None
     language: Optional[str] = None
     module: Optional[str] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True, extra="allow")
 
 
 class GraphEdgeResponse(BaseModel):
     id: str
     source_id: str
     target_id: str
+    source: Optional[str] = None
+    target: Optional[str] = None
     relationship_type: str
+    edge_type: Optional[str] = None
     evidence_file: Optional[str] = None
     evidence_line_start: Optional[int] = None
     evidence_line_end: Optional[int] = None
+    evidence_type: Optional[str] = None
+    evidence_source: Optional[str] = None
     weight: float = 1.0
     confidence: float = 1.0
+    properties: Optional[Dict[str, Any]] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True, extra="allow")
 
 
 class GraphResponse(BaseModel):
@@ -158,6 +162,40 @@ class GraphResponse(BaseModel):
     edges: List[GraphEdgeResponse]
     total_nodes: int
     total_edges: int
+    total_functions: Optional[int] = None
+    total_classes: Optional[int] = None
+    call_relationships: Optional[int] = None
+    import_relationships: Optional[int] = None
+    inheritance_relationships: Optional[int] = None
+    instantiation_relationships: Optional[int] = None
+
+
+class GraphNeighborhoodResponse(BaseModel):
+    root_node: str
+    depth: int
+    nodes: List[GraphNodeResponse]
+    edges: List[GraphEdgeResponse]
+
+
+class GraphNodeDetailResponse(BaseModel):
+    node: GraphNodeResponse
+    incoming_edges: List[GraphEdgeResponse]
+    outgoing_edges: List[GraphEdgeResponse]
+    call_hierarchy: Optional[Dict[str, Any]] = None
+
+
+class GraphIntegrityResponse(BaseModel):
+    is_valid: bool
+    project_id: str
+    total_nodes: int
+    total_edges: int
+    dangling_edges_count: int
+    orphan_nodes_count: int
+    cyclical_components_count: int
+    unresolved_calls_count: int
+    node_type_distribution: Dict[str, int]
+    edge_type_distribution: Dict[str, int]
+    diagnostics: List[str]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -183,8 +221,7 @@ class ClaimResponse(BaseModel):
     confidence: float
     evidence: Optional[List[EvidenceItem]] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -242,12 +279,17 @@ class TraceResponse(BaseModel):
 class ImpactRequest(BaseModel):
     entity: str = Field(..., description="Function, class, or file to analyze")
     entity_type: str = Field(default="function")
+    depth: int = Field(default=2, ge=1, le=10, description="Traversal depth for indirect impact analysis")
 
 
 class ImpactResponse(BaseModel):
     entity: str
     affected_callers: List[str] = []
     affected_callees: List[str] = []
+    direct_callers: List[str] = []
+    indirect_callers: List[str] = []
+    direct_callees: List[str] = []
+    indirect_callees: List[str] = []
     affected_classes: List[str] = []
     affected_apis: List[str] = []
     affected_tests: List[str] = []
@@ -294,6 +336,9 @@ class ProjectOverview(BaseModel):
     architecture_summary: Optional[str] = None
     executive_summary: Optional[str] = None
     tech_stack: Optional[List[str]] = None
+    api_endpoints: Optional[List[Dict[str, Any]]] = None
+    dependencies: Optional[List[Dict[str, Any]]] = None
+    import_summary: Optional[Dict[str, Any]] = None
 
 
 class AnalysisError(BaseModel):
@@ -302,6 +347,52 @@ class AnalysisError(BaseModel):
     severity: str = "WARNING"
     affected_files: Optional[List[str]] = None
     fallback: Optional[str] = None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Import Analysis Schemas
+# ─────────────────────────────────────────────────────────────────────────────
+
+class ImportRecordSchema(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    id: Optional[str] = None
+    source_file: str
+    imported_module: str
+    module_name: Optional[str] = None
+    imported_symbol: Optional[str] = None
+    symbol_name: Optional[str] = None
+    import_type: str
+    alias: Optional[str] = None
+    line_number: Optional[int] = None
+    resolved_target: Optional[str] = None
+    target_file: Optional[str] = None
+    dependency_category: str  # INTERNAL, EXTERNAL, STANDARD_LIBRARY, UNRESOLVED
+    category: Optional[str] = None
+
+
+class ImportSummarySchema(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    total_imports: int = 0
+    unique_modules: int = 0
+    internal_imports: int = 0
+    external_imports: int = 0
+    stdlib_imports: int = 0
+    unresolved_imports: int = 0
+    files_with_imports: int = 0
+    top_imported_modules: List[Dict[str, Any]] = Field(default_factory=list)
+    language_breakdown: Dict[str, int] = Field(default_factory=dict)
+
+
+class ImportAnalysisResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    project_id: str
+    status: Optional[str] = "COMPLETED"
+    summary: ImportSummarySchema
+    imports: List[ImportRecordSchema]
+    graph: Optional[GraphResponse] = None
 
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from 'react'
+import React, { useState, useCallback, useRef, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useDropzone } from 'react-dropzone'
@@ -6,7 +6,8 @@ import {
   Plus, Upload, Brain, Trash2, ExternalLink, 
   Clock, CheckCircle2, AlertCircle, Loader2, 
   FileArchive, Code2, ChevronRight, RefreshCw,
-  FolderOpen, BarChart3, Database, Layers
+  FolderOpen, BarChart3, Database, Layers,
+  Files, FileText, X, Check, ArrowRight
 } from 'lucide-react'
 import { listProjects, createProject, uploadRepository, deleteProject } from '../api/client'
 import type { Project } from '../store/appStore'
@@ -25,97 +26,469 @@ const STATUS_CONFIG: Record<string, { color: string; icon: React.ReactNode; labe
   PARTIAL:         { color: 'badge-uncertain', icon: <AlertCircle size={10}/>, label: 'Partial' },
 }
 
+type UploadMode = 'zip' | 'folder'
+
+interface StagedFile {
+  file: File
+  relativePath: string
+  name: string
+  size: number
+  extension: string
+}
+
 function UploadModal({ projectId, onClose, onComplete }: {
   projectId: string; onClose: () => void; onComplete: () => void
 }) {
+  const [uploadMode, setUploadMode] = useState<UploadMode>('zip')
+  const [stagedFiles, setStagedFiles] = useState<StagedFile[]>([])
+  const [folderName, setFolderName] = useState<string>('')
   const [uploadProgress, setUploadProgress] = useState(0)
   const [uploading, setUploading] = useState(false)
   const [error, setError] = useState('')
 
-  const onDrop = useCallback(async (files: File[]) => {
-    const file = files[0]
-    if (!file) return
-    if (!file.name.toLowerCase().endsWith('.zip')) {
-      setError('Only ZIP files are supported')
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const folderInputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    if (folderInputRef.current) {
+      folderInputRef.current.setAttribute('webkitdirectory', '')
+      folderInputRef.current.setAttribute('directory', '')
+    }
+  }, [])
+
+  const formatBytes = (bytes: number) => {
+    if (bytes === 0) return '0 B'
+    const k = 1024
+    const sizes = ['B', 'KB', 'MB', 'GB']
+    const i = Math.floor(Math.log(bytes) / Math.log(k))
+    return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i]
+  }
+
+  const addFilesToStaging = useCallback((rawItems: { file: File; relativePath?: string }[], mode: UploadMode) => {
+    setError('')
+    if (rawItems.length === 0) return
+
+    if (mode === 'zip') {
+      const zipItem = rawItems.find(item => item.file.name.toLowerCase().endsWith('.zip'))
+      if (!zipItem) {
+        setError('Please select a valid .zip archive file.')
+        return
+      }
+      setFolderName('')
+      setStagedFiles([{
+        file: zipItem.file,
+        relativePath: zipItem.file.name,
+        name: zipItem.file.name,
+        size: zipItem.file.size,
+        extension: '.zip',
+      }])
+    } else {
+      // Folder upload mode: normalize paths and detect folder name
+      let items = rawItems.map(item => {
+        const rel = item.relativePath || (item.file as any).webkitRelativePath || item.file.name
+        const cleanRel = rel.replace(/\\/g, '/').replace(/^\/+/, '')
+        const ext = item.file.name.includes('.') ? '.' + item.file.name.split('.').pop()!.toLowerCase() : ''
+        return {
+          file: item.file,
+          relativePath: cleanRel,
+          name: item.file.name,
+          size: item.file.size,
+          extension: ext,
+        }
+      })
+
+      // Strip common root folder prefix if all files share it
+      if (items.length > 0 && items[0].relativePath.includes('/')) {
+        const rootDir = items[0].relativePath.split('/')[0]
+        if (items.every(it => it.relativePath.startsWith(rootDir + '/'))) {
+          setFolderName(rootDir)
+          items = items.map(it => ({
+            ...it,
+            relativePath: it.relativePath.slice(rootDir.length + 1),
+          }))
+        } else {
+          setFolderName(rootDir)
+        }
+      } else if (items.length > 0) {
+        setFolderName('Project Files')
+      }
+
+      setStagedFiles(items)
+    }
+  }, [])
+
+  const handleDrop = useCallback(async (e: React.DragEvent) => {
+    e.preventDefault()
+    e.stopPropagation()
+    if (uploading) return
+
+    setError('')
+    const items = e.dataTransfer.items
+    if (!items || items.length === 0) {
+      if (e.dataTransfer.files.length > 0) {
+        const raw = Array.from(e.dataTransfer.files).map(f => ({ file: f }))
+        addFilesToStaging(raw, uploadMode)
+      }
       return
     }
+
+    const collected: { file: File; relativePath: string }[] = []
+
+    const traverseEntry = async (entry: any, currentPath: string): Promise<void> => {
+      if (entry.isFile) {
+        await new Promise<void>((resolve) => {
+          entry.file((file: File) => {
+            const rel = currentPath ? `${currentPath}/${file.name}` : file.name
+            collected.push({ file, relativePath: rel })
+            resolve()
+          }, () => resolve())
+        })
+      } else if (entry.isDirectory) {
+        const reader = entry.createReader()
+        const readEntries = async () => {
+          const batch: any[] = await new Promise((resolve) => {
+            reader.readEntries((res: any[]) => resolve(res || []), () => resolve([]))
+          })
+          if (batch.length > 0) {
+            for (const child of batch) {
+              await traverseEntry(child, currentPath ? `${currentPath}/${entry.name}` : entry.name)
+            }
+            await readEntries()
+          }
+        }
+        await readEntries()
+      }
+    }
+
+    const entries: any[] = []
+    for (let i = 0; i < items.length; i++) {
+      const entry = items[i].webkitGetAsEntry?.()
+      if (entry) entries.push(entry)
+    }
+
+    if (entries.length > 0) {
+      for (const entry of entries) {
+        await traverseEntry(entry, '')
+      }
+      if (collected.length > 0) {
+        if (uploadMode === 'zip') {
+          const zip = collected.find(c => c.file.name.toLowerCase().endsWith('.zip'))
+          if (zip) {
+            addFilesToStaging([zip], 'zip')
+          } else {
+            setError('Please drop a valid .zip archive file in ZIP Archive mode.')
+          }
+        } else {
+          addFilesToStaging(collected, 'folder')
+        }
+        return
+      }
+    }
+
+    if (e.dataTransfer.files.length > 0) {
+      const raw = Array.from(e.dataTransfer.files).map(f => ({ file: f }))
+      addFilesToStaging(raw, uploadMode)
+    }
+  }, [uploading, uploadMode, addFilesToStaging])
+
+  const removeFile = (index: number) => {
+    setStagedFiles(prev => prev.filter((_, i) => i !== index))
+  }
+
+  const clearAll = () => {
+    setStagedFiles([])
+    setFolderName('')
+    setError('')
+  }
+
+  const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files && e.target.files.length > 0) {
+      const raw = Array.from(e.target.files).map(f => ({ file: f }))
+      addFilesToStaging(raw, 'zip')
+    }
+    e.target.value = ''
+  }
+
+  const handleFolderInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files && e.target.files.length > 0) {
+      const raw = Array.from(e.target.files).map(f => ({
+        file: f,
+        relativePath: (f as any).webkitRelativePath || f.name,
+      }))
+      addFilesToStaging(raw, 'folder')
+    }
+    e.target.value = ''
+  }
+
+  const handleAnalyze = async () => {
+    if (stagedFiles.length === 0) {
+      setError(uploadMode === 'zip' ? 'Please select a ZIP archive.' : 'Please select a project folder.')
+      return
+    }
+
     setUploading(true)
     setError('')
+    setUploadProgress(0)
+
     try {
-      await uploadRepository(projectId, file, setUploadProgress)
+      const rawFiles = stagedFiles.map(s => s.file)
+      const relPaths = stagedFiles.map(s => s.relativePath)
+
+      await uploadRepository(projectId, rawFiles, setUploadProgress, relPaths)
       onComplete()
     } catch (e: any) {
-      setError(e.message)
+      setError(e.response?.data?.detail || e.message || 'Upload failed. Please try again.')
       setUploading(false)
     }
-  }, [projectId, onComplete])
+  }
 
-  const { getRootProps, getInputProps, isDragActive } = useDropzone({
-    onDrop, accept: { 'application/zip': ['.zip'] }, maxFiles: 1, disabled: uploading
-  })
+  const totalSize = stagedFiles.reduce((acc, f) => acc + f.size, 0)
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
-      <div className="card w-full max-w-lg mx-4 p-8 animate-fade-in">
-        <h2 className="text-xl font-bold text-slate-100 mb-2">Upload Repository</h2>
-        <p className="text-sm text-slate-400 mb-6">
-          Upload a ZIP archive of your source code. Maximum {100}MB.
-        </p>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+      <div className="card w-full max-w-2xl max-h-[90vh] flex flex-col p-6 animate-fade-in overflow-hidden">
+        {/* Modal Header */}
+        <div className="flex items-center justify-between pb-4 border-b border-surface-800">
+          <div>
+            <h2 className="text-xl font-bold text-slate-100">Upload Project Repository</h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Select a project folder or ZIP archive for automated reverse engineering
+            </p>
+          </div>
+          {!uploading && (
+            <button onClick={onClose} className="p-1 rounded-md text-slate-400 hover:text-slate-200 hover:bg-surface-800 transition-colors">
+              <X size={18} />
+            </button>
+          )}
+        </div>
 
-        {!uploading ? (
-          <div
-            {...getRootProps()}
-            className={`border-2 border-dashed rounded-xl p-10 text-center cursor-pointer transition-all duration-200
-              ${isDragActive 
-                ? 'border-brand-500 bg-brand-600/10' 
-                : 'border-surface-600 hover:border-brand-500/60 hover:bg-surface-700/30'}`}
-          >
-            <input {...getInputProps()} />
-            <div className="flex flex-col items-center gap-3">
-              <div className={`w-14 h-14 rounded-2xl flex items-center justify-center transition-colors
-                ${isDragActive ? 'bg-brand-600/20' : 'bg-surface-700'}`}>
-                <FileArchive size={28} className={isDragActive ? 'text-brand-400' : 'text-slate-400'} />
+        {/* Upload Mode Tabs: ONLY ZIP Archive and Project Upload */}
+        {!uploading && (
+          <div className="flex border-b border-surface-800 pt-3 gap-2">
+            {[
+              { id: 'zip', label: 'ZIP Archive', icon: <FileArchive size={14} /> },
+              { id: 'folder', label: 'Project Upload', icon: <FolderOpen size={14} /> },
+            ].map(tab => (
+              <button
+                key={tab.id}
+                onClick={() => {
+                  setUploadMode(tab.id as UploadMode)
+                  setStagedFiles([])
+                  setFolderName('')
+                  setError('')
+                }}
+                className={`flex items-center gap-2 px-4 py-2.5 text-xs font-semibold border-b-2 transition-all -mb-px ${
+                  uploadMode === tab.id
+                    ? 'border-brand-500 text-brand-400 bg-brand-500/5'
+                    : 'border-transparent text-slate-400 hover:text-slate-300'
+                }`}
+              >
+                {tab.icon}
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Modal Body */}
+        <div className="flex-1 overflow-y-auto py-4 space-y-4">
+          {!uploading ? (
+            <>
+              {/* Drop / Selection Zone */}
+              <div
+                onClick={() => {
+                  if (uploadMode === 'zip') {
+                    fileInputRef.current?.click()
+                  } else {
+                    folderInputRef.current?.click()
+                  }
+                }}
+                onDragOver={(e) => { e.preventDefault(); e.stopPropagation() }}
+                onDrop={handleDrop}
+                className="border-2 border-dashed rounded-xl p-6 text-center cursor-pointer transition-all border-surface-700 hover:border-brand-500/60 bg-surface-900/40 hover:bg-surface-900/70 group"
+              >
+                <div className="flex flex-col items-center gap-2.5">
+                  <div className="w-14 h-14 rounded-2xl bg-surface-800 border border-surface-700 flex items-center justify-center text-brand-400 group-hover:scale-105 transition-transform">
+                    {uploadMode === 'zip' ? <FileArchive size={28} /> : <FolderOpen size={28} />}
+                  </div>
+
+                  <div>
+                    <p className="text-sm font-semibold text-slate-200">
+                      {uploadMode === 'zip'
+                        ? 'Click to browse or drag & drop a ZIP archive'
+                        : 'Click to choose or drag & drop a Project Folder'}
+                    </p>
+                    <p className="text-xs text-slate-400 mt-1">
+                      {uploadMode === 'zip'
+                        ? 'Accepts .zip archives containing project source code'
+                        : 'Select an entire project directory with source files'}
+                    </p>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Supported: Python, Java, JavaScript, TypeScript, C, C++, Ada, VHDL
+                    </p>
+                  </div>
+
+                  {/* Explicit action button */}
+                  <div className="mt-2">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        if (uploadMode === 'zip') {
+                          fileInputRef.current?.click()
+                        } else {
+                          folderInputRef.current?.click()
+                        }
+                      }}
+                      className="btn-secondary text-xs px-4 py-1.5 shadow-sm"
+                    >
+                      {uploadMode === 'zip' ? 'Browse ZIP File' : 'Choose Project Folder'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Hidden native inputs */}
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".zip"
+                onChange={handleFileInputChange}
+                className="hidden"
+              />
+              <input
+                ref={folderInputRef}
+                type="file"
+                // @ts-ignore
+                webkitdirectory=""
+                directory=""
+                multiple
+                onChange={handleFolderInputChange}
+                className="hidden"
+              />
+
+              {/* Staged File Listing */}
+              {stagedFiles.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs text-slate-400">
+                    <span className="font-semibold text-slate-200 flex items-center gap-2">
+                      {uploadMode === 'folder' ? (
+                        <>
+                          <FolderOpen size={13} className="text-brand-400" />
+                          <span>{folderName ? `${folderName}` : 'Project Folder'} ({stagedFiles.length} files) · {formatBytes(totalSize)}</span>
+                        </>
+                      ) : (
+                        <>
+                          <FileArchive size={13} className="text-brand-400" />
+                          <span>ZIP Archive ({formatBytes(totalSize)})</span>
+                        </>
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={clearAll}
+                      className="text-red-400 hover:text-red-300 text-xs hover:underline"
+                    >
+                      Clear Selection
+                    </button>
+                  </div>
+
+                  <div className="max-h-48 overflow-y-auto space-y-1 rounded-lg border border-surface-800 bg-surface-950/60 p-2">
+                    {stagedFiles.map((sf, idx) => (
+                      <div
+                        key={idx}
+                        className="flex items-center justify-between px-2.5 py-1.5 rounded bg-surface-900/60 hover:bg-surface-800/60 text-xs group transition-colors"
+                      >
+                        <div className="flex items-center gap-2 min-w-0 flex-1 pr-2">
+                          <Code2 size={13} className="text-brand-400 flex-shrink-0" />
+                          <span className="font-mono text-slate-300 truncate" title={sf.relativePath}>
+                            {sf.relativePath}
+                          </span>
+                          {sf.extension && (
+                            <span className="text-[10px] px-1.5 py-0.2 bg-surface-800 text-slate-400 rounded font-mono flex-shrink-0">
+                              {sf.extension}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-3 flex-shrink-0">
+                          <span className="text-[11px] text-slate-500 font-mono">
+                            {formatBytes(sf.size)}
+                          </span>
+                          {uploadMode === 'folder' && (
+                            <button
+                              type="button"
+                              onClick={() => removeFile(idx)}
+                              className="text-slate-500 hover:text-red-400 p-0.5 rounded transition-colors"
+                              title="Remove file"
+                            >
+                              <X size={13} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </>
+          ) : (
+            /* Upload Progress View */
+            <div className="py-8 space-y-4 text-center">
+              <div className="w-12 h-12 rounded-xl bg-brand-600/20 border border-brand-500/30 flex items-center justify-center mx-auto text-brand-400 animate-pulse">
+                <Loader2 size={24} className="animate-spin" />
               </div>
               <div>
-                <p className="text-slate-200 font-medium">
-                  {isDragActive ? 'Drop your ZIP here' : 'Drag & drop ZIP file'}
+                <h3 className="text-base font-semibold text-slate-100">
+                  {uploadProgress < 100 ? 'Uploading Repository...' : 'Starting Unified Analysis...'}
+                </h3>
+                <p className="text-xs text-slate-400 mt-1">
+                  Transferring {stagedFiles.length} file(s) ({formatBytes(totalSize)}) to isolated workspace
                 </p>
-                <p className="text-sm text-slate-400 mt-1">or click to browse</p>
               </div>
-              <div className="flex flex-wrap gap-2 mt-2">
-                {['Python', 'JavaScript', 'TypeScript', 'Java'].map(l => (
-                  <span key={l} className="tag">{l}</span>
-                ))}
+
+              <div className="max-w-md mx-auto space-y-1 text-left">
+                <div className="flex justify-between text-xs text-slate-400">
+                  <span>Progress</span>
+                  <span className="font-mono font-bold text-brand-400">{uploadProgress}%</span>
+                </div>
+                <div className="progress-bar">
+                  <div className="progress-fill" style={{ width: `${uploadProgress}%` }} />
+                </div>
               </div>
             </div>
-          </div>
-        ) : (
-          <div className="py-8">
-            <div className="flex items-center justify-between mb-3">
-              <span className="text-sm text-slate-300 font-medium">
-                {uploadProgress < 100 ? 'Uploading...' : 'Processing...'}
-              </span>
-              <span className="text-sm font-bold text-brand-400">{uploadProgress}%</span>
-            </div>
-            <div className="progress-bar mb-6">
-              <div className="progress-fill" style={{ width: `${uploadProgress}%` }} />
-            </div>
-            <div className="flex items-center gap-2 text-slate-400 text-sm justify-center">
-              <Loader2 size={14} className="animate-spin" />
-              Analysis pipeline started — you can track progress in the dashboard
-            </div>
-          </div>
-        )}
+          )}
 
-        {error && (
-          <div className="mt-4 p-3 bg-red-500/10 border border-red-500/30 rounded-lg text-red-400 text-sm">
-            {error}
-          </div>
-        )}
+          {/* Error Message */}
+          {error && (
+            <div className="p-3 bg-red-500/10 border border-red-500/30 rounded-lg text-red-400 text-xs flex items-start gap-2">
+              <AlertCircle size={15} className="flex-shrink-0 mt-0.5" />
+              <div className="flex-1">{error}</div>
+            </div>
+          )}
+        </div>
 
-        <div className="flex gap-3 mt-6">
+        {/* Modal Footer */}
+        <div className="flex items-center justify-end gap-3 pt-3 border-t border-surface-800">
           {!uploading && (
-            <button onClick={onClose} className="btn-secondary flex-1">Cancel</button>
+            <>
+              <button type="button" onClick={onClose} className="btn-secondary text-xs px-4 py-2">
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleAnalyze}
+                disabled={stagedFiles.length === 0}
+                className="btn-primary text-xs px-5 py-2 flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <span>Analyze Project</span>
+                {stagedFiles.length > 0 && (
+                  <span className="px-1.5 py-0.5 text-[10px] bg-white/20 rounded-full font-mono">
+                    {stagedFiles.length}
+                  </span>
+                )}
+                <ArrowRight size={13} />
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -162,19 +535,26 @@ function ProjectCard({ project, onOpen, onDelete }: {
         </div>
       )}
 
+      {/* Failure message if failed */}
+      {project.status === 'FAILED' && project.error_message && (
+        <div className="mb-3 p-2 bg-red-500/10 border border-red-500/20 rounded text-[11px] text-red-400 line-clamp-2">
+          {project.error_message}
+        </div>
+      )}
+
       {/* Stats */}
       <div className="grid grid-cols-3 gap-3 mb-4">
         {[
-          { icon: <Code2 size={12}/>, label: 'Files', value: project.total_files },
-          { icon: <Layers size={12}/>, label: 'Classes', value: project.total_classes },
-          { icon: <BarChart3 size={12}/>, label: 'Functions', value: project.total_functions },
+          { icon: <Code2 size={12}/>, label: 'Files', value: project.total_files || 0 },
+          { icon: <Layers size={12}/>, label: 'Classes', value: project.total_classes || 0 },
+          { icon: <BarChart3 size={12}/>, label: 'Functions', value: project.total_functions || 0 },
         ].map((s) => (
           <div key={s.label} className="text-center p-2 bg-surface-900/60 rounded-lg">
             <div className="flex items-center justify-center gap-1 text-slate-400 mb-1">
               {s.icon}
               <span className="text-[10px] font-medium uppercase tracking-wide">{s.label}</span>
             </div>
-            <div className="text-sm font-bold text-slate-200">{s.value.toLocaleString()}</div>
+            <div className="text-sm font-bold text-slate-200">{(s.value || 0).toLocaleString()}</div>
           </div>
         ))}
       </div>
@@ -209,11 +589,18 @@ export default function ProjectsPage() {
   const [showNew, setShowNew] = useState(false)
   const [projectName, setProjectName] = useState('')
   const [uploadProjectId, setUploadProjectId] = useState<string | null>(null)
+  const [isClearing, setIsClearing] = useState(false)
 
   const { data, isLoading, refetch } = useQuery({
     queryKey: ['projects'],
     queryFn: () => listProjects(),
-    refetchInterval: 5000, // Poll every 5s for running analyses
+    refetchInterval: (query) => {
+      const projs = query.state.data?.projects || []
+      const anyRunning = projs.some(
+        (p: Project) => !['COMPLETED', 'FAILED', 'PARTIAL', 'QUEUED'].includes(p.status)
+      )
+      return anyRunning ? 1000 : 5000
+    },
   })
 
   const createMutation = useMutation({
@@ -221,14 +608,11 @@ export default function ProjectsPage() {
     onSuccess: (project: any) => {
       setProjectName('')
       setShowNew(false)
-      setUploadProjectId(project?.id || ('proj-' + Date.now()))
+      setUploadProjectId(project.id)
       queryClient.invalidateQueries({ queryKey: ['projects'] })
     },
     onError: (err: any) => {
-      console.warn('Project creation error, opening upload modal', err)
-      setProjectName('')
-      setShowNew(false)
-      setUploadProjectId('proj-' + Date.now())
+      alert(err.message || 'Failed to create project')
     }
   })
 
@@ -238,6 +622,26 @@ export default function ProjectsPage() {
   })
 
   const projects: Project[] = data?.projects || []
+
+  const handleClearAll = async () => {
+    if (projects.length === 0) return
+    const msg = projects.length === 1
+      ? 'Are you sure you want to delete this project and all its analysis data?'
+      : `Are you sure you want to delete all ${projects.length} projects and all their analysis data? This action cannot be undone.`
+    if (!confirm(msg)) {
+      return
+    }
+    setIsClearing(true)
+    try {
+      await Promise.all(projects.map(p => deleteProject(p.id)))
+    } catch (err) {
+      console.error('Failed to delete some projects:', err)
+      alert('Some projects could not be deleted.')
+    } finally {
+      setIsClearing(false)
+      queryClient.invalidateQueries({ queryKey: ['projects'] })
+    }
+  }
 
   return (
     <div className="min-h-screen bg-surface-950">
@@ -252,9 +656,20 @@ export default function ProjectsPage() {
             <span className="font-bold text-slate-100">ReverseAI</span>
           </div>
           <div className="flex items-center gap-3">
-            <button onClick={() => refetch()} className="btn-ghost p-2">
+            <button onClick={() => refetch()} className="btn-ghost p-2" title="Refresh projects">
               <RefreshCw size={15} />
             </button>
+            {projects.length > 0 && (
+              <button
+                onClick={handleClearAll}
+                disabled={isClearing}
+                className="btn-secondary text-red-400 hover:text-red-300 hover:bg-red-500/10 border-red-500/30 flex items-center gap-1.5 text-xs py-2 px-3"
+                title="Clear all projects"
+              >
+                {isClearing ? <Loader2 size={14} className="animate-spin" /> : <Trash2 size={14} />}
+                Clear All {projects.length > 1 ? `(${projects.length})` : ''}
+              </button>
+            )}
             <button
               onClick={() => setShowNew(true)}
               className="btn-primary"
@@ -267,11 +682,23 @@ export default function ProjectsPage() {
 
       <main className="max-w-7xl mx-auto px-6 py-10">
         {/* Title */}
-        <div className="mb-8">
-          <h1 className="text-3xl font-bold text-slate-100">Projects</h1>
-          <p className="text-slate-400 mt-1">
-            Upload and analyze software repositories
-          </p>
+        <div className="mb-8 flex items-center justify-between">
+          <div>
+            <h1 className="text-3xl font-bold text-slate-100">Projects</h1>
+            <p className="text-slate-400 mt-1">
+              Upload and analyze software repositories
+            </p>
+          </div>
+          {projects.length > 1 && (
+            <button
+              onClick={handleClearAll}
+              disabled={isClearing}
+              className="text-xs text-red-400 hover:text-red-300 hover:bg-red-500/10 border border-red-500/20 px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors"
+            >
+              {isClearing ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
+              Clear All Projects ({projects.length})
+            </button>
+          )}
         </div>
 
         {/* New project form */}

@@ -5,6 +5,7 @@ Updates project status in the database at each step.
 """
 import asyncio
 import json
+import uuid
 import structlog
 import traceback
 from datetime import datetime
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Dict, Any, Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update
+from sqlalchemy import select, update, delete
 
 from backend.core.config import settings
 from backend.models.database import (
@@ -56,38 +57,73 @@ async def update_project_status(
 async def run_analysis_pipeline(
     db: AsyncSession,
     project_id: str,
-    archive_path: str,
+    archive_path: Optional[str] = None,
+    source_path: Optional[str] = None,
 ):
     """
-    Full analysis pipeline for an uploaded repository.
+    Full unified analysis pipeline for an uploaded repository, folder, or file(s).
+    Supports ZIP archives, folder trees, and individual/multiple source files.
     This is the main entry point called by the background worker.
     """
     log = logger.bind(project_id=project_id)
-    log.info("Starting analysis pipeline")
+    log.info("Starting unified analysis pipeline", archive_path=archive_path, source_path=source_path)
 
     try:
-        # ── Phase 1: EXTRACTING ──────────────────────────────────────────
+        # ── Pre-clean: Ensure isolation on re-analysis ──────────────────
+        from backend.models.database import Claim, AnalysisError as DBAnalysisError
+        await db.execute(delete(Claim).where(Claim.project_id == project_id))
+        await db.execute(delete(DBAnalysisError).where(DBAnalysisError.project_id == project_id))
+        await db.execute(delete(GraphEdge).where(GraphEdge.project_id == project_id))
+        await db.execute(delete(GraphNode).where(GraphNode.project_id == project_id))
+        await db.execute(delete(Symbol).where(Symbol.project_id == project_id))
+        await db.execute(delete(RepositoryFile).where(RepositoryFile.project_id == project_id))
+        await db.flush()
+
+        # ── Phase 1: EXTRACTING / PREPARING SOURCE ───────────────────────
         await update_project_status(db, project_id, AnalysisStatus.EXTRACTING, 5.0)
 
-        try:
-            extraction_path, extraction_manifest = validate_and_extract(
-                archive_path=archive_path,
-                workspace_dir=settings.workspace_dir,
-                project_id=project_id,
-            )
-        except Exception as e:
-            await _record_error(db, project_id, "extractor", str(e), severity="ERROR")
-            await update_project_status(
-                db, project_id, AnalysisStatus.FAILED, 0.0,
-                error_message=f"Extraction failed: {e}"
-            )
-            return
+        if source_path:
+            # Files or folder uploaded directly to workspace source directory
+            extraction_path = source_path
+            src_p = Path(source_path)
+            all_file_paths = [p for p in src_p.rglob("*") if p.is_file()]
+            file_count = len(all_file_paths)
+            total_bytes = sum(p.stat().st_size for p in all_file_paths)
+
+            extraction_manifest = {
+                "extraction_path": str(extraction_path),
+                "workspace_path": str(src_p.parent),
+                "archive_size_bytes": total_bytes,
+                "extracted_files": file_count,
+            }
+        else:
+            try:
+                extraction_path, extraction_manifest = validate_and_extract(
+                    archive_path=archive_path,
+                    workspace_dir=settings.workspace_dir,
+                    project_id=project_id,
+                )
+            except Exception as e:
+                err_msg = f"Extraction failed: {e}"
+                log.warning("Archive extraction failed", error=err_msg)
+                await _record_error(db, project_id, "extractor", str(e), severity="ERROR")
+                await update_project_status(
+                    db, project_id, AnalysisStatus.FAILED, 0.0,
+                    error_message=err_msg,
+                    total_files=0,
+                    total_lines_of_code=0,
+                    total_classes=0,
+                    total_functions=0,
+                    total_dependencies=0,
+                    total_api_endpoints=0,
+                )
+                return
 
         await update_project_status(
             db, project_id, AnalysisStatus.EXTRACTING, 15.0,
             workspace_path=settings.workspace_dir + "/" + project_id,
-            archive_size_bytes=extraction_manifest.get("archive_size_bytes"),
-            file_count=extraction_manifest.get("extracted_files"),
+            archive_size_bytes=extraction_manifest.get("archive_size_bytes", 0),
+            file_count=extraction_manifest.get("extracted_files", 0),
         )
 
         # ── Phase 2: DISCOVERING ─────────────────────────────────────────
@@ -95,6 +131,33 @@ async def run_analysis_pipeline(
 
         discovery = RepositoryDiscovery(extraction_path)
         manifest = discovery.discover()
+
+        # ── Explicit Validation Step: Check for supported source files ───
+        supported_count = manifest.get("supported_source_count", 0)
+        total_files = manifest.get("total_files", 0)
+
+        if supported_count == 0:
+            if total_files == 0:
+                err_msg = "Uploaded project is empty (0 files found in archive/upload)."
+            else:
+                err_msg = (
+                    f"No supported programming-language files found in uploaded project. "
+                    f"Found {total_files} file(s), but none match supported languages: "
+                    f"Python, Java, JavaScript, TypeScript, C, C++, Ada, VHDL."
+                )
+            log.warning("Validation failed: no supported source files", error=err_msg, total_files=total_files)
+            await _record_error(db, project_id, "validator", err_msg, severity="ERROR")
+            await update_project_status(
+                db, project_id, AnalysisStatus.FAILED, 0.0,
+                error_message=err_msg,
+                total_files=total_files,
+                total_lines_of_code=0,
+                total_classes=0,
+                total_functions=0,
+                total_dependencies=0,
+                total_api_endpoints=0,
+            )
+            return
 
         # Persist file records
         files_created = await _persist_files(db, project_id, manifest, extraction_path)
@@ -114,22 +177,72 @@ async def run_analysis_pipeline(
             total_lines_of_code=manifest.get("total_loc", 0),
         )
 
-        # ── Phase 3: PARSING ─────────────────────────────────────────────
+        # ── Phase 3: PARSING (Parallel AST with Incremental Cache) ───────
         await update_project_status(db, project_id, AnalysisStatus.PARSING, 40.0)
+
+        # Load incremental parse cache if present
+        cache_file = Path(extraction_path) / ".parse_cache.json"
+        cached_results: Dict[str, Any] = {}
+        if cache_file.exists():
+            try:
+                with open(cache_file, "r", encoding="utf-8") as cf:
+                    cached_results = json.load(cf)
+            except Exception as e:
+                log.warning("Could not read parse cache, re-parsing all files", error=str(e))
+                cached_results = {}
 
         parse_results = parse_repository(
             extraction_path=extraction_path,
             file_records=manifest.get("files", []),
+            cached_file_results=cached_results,
         )
+
+        # Persist updated incremental parse cache for future runs
+        try:
+            new_cache = {}
+            for res in parse_results.get("file_results", []):
+                if res.get("success"):
+                    rel_p = res.get("file")
+                    f_hash = next((f.get("content_hash") for f in manifest.get("files", []) if f.get("relative_path") == rel_p), None)
+                    if rel_p and f_hash:
+                        new_cache[rel_p] = {
+                            "content_hash": f_hash,
+                            "result": res,
+                        }
+            with open(cache_file, "w", encoding="utf-8") as cf:
+                json.dump(new_cache, cf)
+        except Exception as e:
+            log.warning("Could not persist parse cache", error=str(e))
 
         # Persist symbols
         await _persist_symbols(db, project_id, parse_results, files_created)
+
+        # Extract dependencies and web API endpoints
+        from backend.analysis.dependency_extractor import extract_all_dependencies
+        from backend.analysis.api_extractor import extract_all_api_endpoints
+
+        internal_file_paths = [f["relative_path"] for f in manifest.get("files", [])]
+        dep_info = extract_all_dependencies(
+            extraction_path=extraction_path,
+            all_imports=parse_results.get("all_imports", []),
+            internal_files=internal_file_paths,
+        )
+        api_info = extract_all_api_endpoints(
+            extraction_path=extraction_path,
+            parse_results=parse_results,
+            manifest=manifest,
+        )
+
+        parse_results["all_dependencies"] = dep_info.get("all_dependencies", [])
+        parse_results["all_apis"] = api_info.get("endpoints", [])
 
         stats = parse_results.get("stats", {})
         await update_project_status(
             db, project_id, AnalysisStatus.PARSING, 55.0,
             total_classes=stats.get("total_classes", 0),
             total_functions=stats.get("total_functions", 0),
+            total_dependencies=dep_info.get("total_dependencies", 0),
+            total_api_endpoints=api_info.get("total_endpoints", 0),
         )
 
         # Log unsupported languages
@@ -141,6 +254,39 @@ async def run_analysis_pipeline(
                 fallback="basic_symbol_extraction",
             )
 
+        # ── Import Detection & Import Relationship Analysis ──────────────
+        from backend.analysis.import_analyzer import analyze_project_imports
+        import_analysis = analyze_project_imports(
+            extraction_path=extraction_path,
+            all_imports=parse_results.get("all_imports", []),
+            manifest=manifest,
+            manifest_dependencies=dep_info.get("manifest_dependencies", []),
+        )
+        parse_results["import_analysis"] = import_analysis
+
+        # Persist import analysis artifact to disk and database for fast O(1) retrieval
+        try:
+            import_file = Path(extraction_path) / "imports_analysis.json"
+            with open(import_file, "w", encoding="utf-8") as imf:
+                json.dump(import_analysis, imf, indent=2)
+
+            from backend.models.database import GeneratedArtifact
+            await db.execute(delete(GeneratedArtifact).where(
+                GeneratedArtifact.project_id == project_id,
+                GeneratedArtifact.artifact_type == "import_analysis",
+            ))
+            db.add(GeneratedArtifact(
+                project_id=project_id,
+                artifact_type="import_analysis",
+                title="Import Analysis & Dependency Relationships",
+                content=json.dumps(import_analysis),
+                format="json",
+                is_verified=True,
+            ))
+            await db.flush()
+        except Exception as e:
+            log.warning("Could not persist import analysis artifact", error=str(e))
+
         # ── Phase 4: BUILDING GRAPHS ─────────────────────────────────────
         await update_project_status(db, project_id, AnalysisStatus.BUILDING_GRAPHS, 60.0)
 
@@ -150,10 +296,10 @@ async def run_analysis_pipeline(
         # Persist graph nodes and edges
         await _persist_graph(db, project_id, graph_result["graph_data"])
 
-        graph_stats = graph_result.get("stats", {})
         await update_project_status(
             db, project_id, AnalysisStatus.BUILDING_GRAPHS, 72.0,
-            total_dependencies=graph_stats.get("import_edges", 0),
+            total_dependencies=dep_info.get("total_dependencies", 0),
+            total_api_endpoints=api_info.get("total_endpoints", 0),
         )
 
         # ── Phase 5: INDEXING ────────────────────────────────────────────
@@ -207,6 +353,10 @@ async def run_analysis_pipeline(
 
     except Exception as e:
         log.error("Pipeline failed with unexpected error", error=str(e), traceback=traceback.format_exc())
+        try:
+            await db.rollback()
+        except Exception:
+            pass
         await _record_error(db, project_id, "pipeline", str(e), severity="ERROR")
         await update_project_status(
             db, project_id, AnalysisStatus.FAILED, 0.0,
@@ -225,6 +375,9 @@ async def _run_agent_analysis_phase(
     Generates verified structural and architectural claims for the repository.
     """
     from backend.models.database import Claim, VerificationStatus
+
+    if not manifest.get("files") or manifest.get("total_loc", 0) == 0:
+        return
 
     claims_to_add = []
 
@@ -280,6 +433,9 @@ async def _persist_files(
     extraction_path: str,
 ) -> Dict[str, str]:
     """Save file records to database. Returns {relative_path: file_id}."""
+    await db.execute(delete(RepositoryFile).where(RepositoryFile.project_id == project_id))
+    await db.flush()
+
     file_id_map = {}
     batch = []
 
@@ -321,70 +477,82 @@ async def _persist_symbols(
     parse_results: Dict[str, Any],
     file_id_map: Dict[str, str],
 ):
-    """Save extracted symbols (classes, functions) to database."""
-    batch = []
+    """Save extracted symbols (classes, functions) to database idempotently and atomically."""
+    try:
+        async with db.begin_nested():
+            await db.execute(delete(Symbol).where(Symbol.project_id == project_id))
+            await db.flush()
 
-    for cls in parse_results.get("all_classes", []):
-        file_id = file_id_map.get(cls.get("file"))
-        batch.append(Symbol(
-            project_id=project_id,
-            file_id=file_id,
-            name=cls["name"],
-            qualified_name=f"{cls.get('file')}::{cls['name']}",
-            symbol_type=SymbolType.CLASS,
-            language=cls.get("language"),
-            line_start=cls.get("line_start"),
-            line_end=cls.get("line_end"),
-            docstring=cls.get("docstring"),
-            parameters=None,
-            decorators=cls.get("decorators"),
-            modifiers={"bases": cls.get("bases", [])},
-        ))
+            batch = []
 
-        # Methods
-        for method in cls.get("methods", []):
-            batch.append(Symbol(
-                project_id=project_id,
-                file_id=file_id,
-                name=method["name"],
-                qualified_name=f"{cls.get('file')}::{cls['name']}.{method['name']}",
-                symbol_type=SymbolType.METHOD,
-                language=cls.get("language"),
-                line_start=method.get("line_start"),
-                line_end=method.get("line_end"),
-                docstring=method.get("docstring"),
-                parameters=method.get("parameters"),
-                return_type=method.get("return_type"),
-                decorators=method.get("decorators"),
-                modifiers={
-                    "is_async": method.get("is_async", False),
-                    "is_static": method.get("is_static", False),
-                    "is_classmethod": method.get("is_classmethod", False),
-                },
-            ))
+            for cls in parse_results.get("all_classes", []):
+                file_id = file_id_map.get(cls.get("file"))
+                batch.append(Symbol(
+                    project_id=project_id,
+                    file_id=file_id,
+                    name=cls["name"],
+                    qualified_name=f"{cls.get('file')}::{cls['name']}",
+                    symbol_type=SymbolType.CLASS,
+                    language=cls.get("language"),
+                    line_start=cls.get("line_start"),
+                    line_end=cls.get("line_end"),
+                    docstring=cls.get("docstring"),
+                    parameters=None,
+                    decorators=cls.get("decorators"),
+                    modifiers={"bases": cls.get("bases", [])},
+                ))
 
-    for fn in parse_results.get("all_functions", []):
-        file_id = file_id_map.get(fn.get("file"))
-        batch.append(Symbol(
-            project_id=project_id,
-            file_id=file_id,
-            name=fn["name"],
-            qualified_name=f"{fn.get('file')}::{fn['name']}",
-            symbol_type=SymbolType.FUNCTION,
-            language=fn.get("language"),
-            line_start=fn.get("line_start"),
-            line_end=fn.get("line_end"),
-            docstring=fn.get("docstring"),
-            parameters=fn.get("parameters"),
-            return_type=fn.get("return_type"),
-            decorators=fn.get("decorators"),
-            modifiers={"is_async": fn.get("is_async", False)},
-        ))
+                # Methods
+                for method in cls.get("methods", []):
+                    batch.append(Symbol(
+                        project_id=project_id,
+                        file_id=file_id,
+                        name=method["name"],
+                        qualified_name=f"{cls.get('file')}::{cls['name']}.{method['name']}",
+                        symbol_type=SymbolType.METHOD,
+                        language=cls.get("language"),
+                        line_start=method.get("line_start"),
+                        line_end=method.get("line_end"),
+                        docstring=method.get("docstring"),
+                        parameters=method.get("parameters"),
+                        return_type=method.get("return_type"),
+                        decorators=method.get("decorators"),
+                        modifiers={
+                            "is_async": method.get("is_async", False),
+                            "is_static": method.get("is_static", False),
+                            "is_classmethod": method.get("is_classmethod", False),
+                        },
+                    ))
 
-    # Batch insert
-    if batch:
-        db.add_all(batch)
+            for fn in parse_results.get("all_functions", []):
+                file_id = file_id_map.get(fn.get("file"))
+                batch.append(Symbol(
+                    project_id=project_id,
+                    file_id=file_id,
+                    name=fn["name"],
+                    qualified_name=f"{fn.get('file')}::{fn['name']}",
+                    symbol_type=SymbolType.FUNCTION,
+                    language=fn.get("language"),
+                    line_start=fn.get("line_start"),
+                    line_end=fn.get("line_end"),
+                    docstring=fn.get("docstring"),
+                    parameters=fn.get("parameters"),
+                    return_type=fn.get("return_type"),
+                    decorators=fn.get("decorators"),
+                    modifiers={"is_async": fn.get("is_async", False)},
+                ))
+
+            # Batch insert in chunks of 500
+            if batch:
+                for chunk_idx in range(0, len(batch), 500):
+                    db.add_all(batch[chunk_idx:chunk_idx + 500])
+                    await db.flush()
+
         await db.commit()
+    except Exception as exc:
+        await db.rollback()
+        logger.error("Failed to persist symbols; transaction rolled back", project_id=project_id, error=str(exc))
+        raise
 
 
 async def _persist_graph(
@@ -392,85 +560,95 @@ async def _persist_graph(
     project_id: str,
     graph_data: Dict[str, Any],
 ):
-    """Persist graph nodes and edges to database."""
-    node_id_map: Dict[str, str] = {}
+    """
+    Persist graph nodes and edges to database with complete idempotency and transaction safety.
+    Guarantees atomic rollback on failure, leaving previous state intact without partial records.
+    """
+    try:
+        async with db.begin_nested():
+            # Delete existing graph edges and nodes for project to guarantee zero duplicates/stale edges
+            await db.execute(delete(GraphEdge).where(GraphEdge.project_id == project_id))
+            await db.execute(delete(GraphNode).where(GraphNode.project_id == project_id))
+            await db.flush()
 
-    # Nodes
-    node_batch = []
-    for n in graph_data.get("nodes", []):
-        node_type_str = n.get("node_type", "FILE")
-        try:
-            ntype = NodeType(node_type_str)
-        except ValueError:
-            ntype = NodeType.FILE
+            orig_to_db: Dict[str, str] = {}
 
-        db_node = GraphNode(
-            project_id=project_id,
-            node_type=ntype,
-            label=n.get("label", ""),
-            qualified_name=n.get("qualified_name"),
-            file_path=n.get("file_path"),
-            line_start=n.get("line_start"),
-            line_end=n.get("line_end"),
-            language=n.get("language"),
-            module=n.get("module"),
-            properties=n.get("properties"),
-        )
-        node_batch.append((n["id"], db_node))
+            # Nodes
+            node_objects = []
+            for n in graph_data.get("nodes", []):
+                node_type_str = n.get("node_type", "FILE")
+                try:
+                    ntype = NodeType(node_type_str)
+                except ValueError:
+                    ntype = NodeType.FILE
 
-    for _, node in node_batch:
-        db.add(node)
+                node_id = str(uuid.uuid4())
+                orig_to_db[n["id"]] = node_id
+                if n.get("qualified_name"):
+                    orig_to_db[n["qualified_name"]] = node_id
 
-    await db.flush()
+                db_node = GraphNode(
+                    id=node_id,
+                    project_id=project_id,
+                    node_type=ntype,
+                    label=n.get("label", ""),
+                    qualified_name=n.get("qualified_name"),
+                    file_path=n.get("file_path"),
+                    line_start=n.get("line_start"),
+                    line_end=n.get("line_end"),
+                    language=n.get("language"),
+                    module=n.get("module"),
+                    properties=n.get("properties"),
+                )
+                node_objects.append(db_node)
 
-    # Build internal_id -> db_id map
-    result = await db.execute(
-        select(GraphNode.qualified_name, GraphNode.id)
-        .where(GraphNode.project_id == project_id)
-    )
-    qname_to_dbid = {row[0]: str(row[1]) for row in result.fetchall()}
+            if node_objects:
+                for chunk_idx in range(0, len(node_objects), 1000):
+                    db.add_all(node_objects[chunk_idx:chunk_idx + 1000])
+                    await db.flush()
 
-    # Map original IDs to DB IDs via qualified_name
-    orig_to_db: Dict[str, str] = {}
-    for orig_id, node_obj in node_batch:
-        qname = node_obj.qualified_name or orig_id
-        if qname in qname_to_dbid:
-            orig_to_db[orig_id] = qname_to_dbid[qname]
+            # Edges
+            edge_batch = []
+            for e in graph_data.get("edges", []):
+                src_db = orig_to_db.get(e["source_id"])
+                tgt_db = orig_to_db.get(e["target_id"])
+                if not src_db or not tgt_db:
+                    continue
 
-    # Edges
-    edge_batch = []
-    for e in graph_data.get("edges", []):
-        src_db = orig_to_db.get(e["source_id"])
-        tgt_db = orig_to_db.get(e["target_id"])
-        if not src_db or not tgt_db:
-            continue
+                rel_str = e.get("relationship_type", "CONTAINS")
+                try:
+                    rel_type = RelationshipType(rel_str)
+                except ValueError:
+                    rel_type = RelationshipType.CONTAINS
 
-        rel_str = e.get("relationship_type", "CONTAINS")
-        try:
-            rel_type = RelationshipType(rel_str)
-        except ValueError:
-            rel_type = RelationshipType.CONTAINS
+                edge_batch.append(GraphEdge(
+                    id=str(uuid.uuid4()),
+                    project_id=project_id,
+                    source_id=src_db,
+                    target_id=tgt_db,
+                    relationship_type=rel_type,
+                    evidence_file=e.get("evidence_file"),
+                    evidence_line_start=e.get("evidence_line_start"),
+                    evidence_line_end=e.get("evidence_line_end"),
+                    evidence_type=e.get("evidence_type"),
+                    evidence_source=e.get("evidence_source"),
+                    weight=e.get("weight", 1.0),
+                    confidence=e.get("confidence", 1.0),
+                    properties=e.get("properties"),
+                ))
 
-        edge_batch.append(GraphEdge(
-            project_id=project_id,
-            source_id=src_db,
-            target_id=tgt_db,
-            relationship_type=rel_type,
-            evidence_file=e.get("evidence_file"),
-            evidence_line_start=e.get("evidence_line_start"),
-            evidence_line_end=e.get("evidence_line_end"),
-            evidence_type=e.get("evidence_type"),
-            evidence_source=e.get("evidence_source"),
-            weight=e.get("weight", 1.0),
-            confidence=e.get("confidence", 1.0),
-        ))
+            if edge_batch:
+                for chunk_idx in range(0, len(edge_batch), 1000):
+                    db.add_all(edge_batch[chunk_idx:chunk_idx + 1000])
+                    await db.flush()
 
-    if edge_batch:
-        db.add_all(edge_batch)
-
-    await db.commit()
-    logger.info("Graph persisted to database",
-                nodes=len(node_batch), edges=len(edge_batch))
+            await db.commit()
+            logger.info("Graph persisted to database",
+                        nodes=len(node_objects), edges=len(edge_batch))
+    except Exception as exc:
+        await db.rollback()
+        logger.error("Failed to persist graph; transaction rolled back", project_id=project_id, error=str(exc))
+        raise
 
 
 async def _record_error(

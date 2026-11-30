@@ -119,34 +119,43 @@ class VectorStore:
         except Exception as e:
             logger.warning("Could not persist local vector index to disk", error=str(e))
 
-        # 2. Persist to PostgreSQL if DB session is available
+        # 2. Persist to PostgreSQL if DB session is active and dialect is PostgreSQL
         if db is not None:
+            dialect_str = ""
             try:
-                from backend.models.database import CodeChunk
-                for chunk, emb in zip(chunks, embeddings):
-                    db_chunk = CodeChunk(
-                        id=chunk["chunk_id"],
-                        project_id=project_id,
-                        file_id=chunk.get("file_id"),
-                        file_path=chunk["file_path"],
-                        language=chunk.get("language"),
-                        symbol_name=chunk.get("symbol_name"),
-                        symbol_type=chunk.get("symbol_type"),
-                        class_name=chunk.get("class_name"),
-                        start_line=chunk.get("start_line", 1),
-                        end_line=chunk.get("end_line", 1),
-                        chunk_type=chunk.get("chunk_type", "code"),
-                        content=chunk.get("content", ""),
-                        contextualized_text=chunk.get("contextualized_text", ""),
-                        embedding=emb,
-                        chunk_metadata=chunk.get("metadata", {}),
-                    )
-                    db.add(db_chunk)
-                await db.commit()
-                logger.info("Chunks successfully persisted to PostgreSQL", count=len(chunks))
-            except Exception as e:
-                logger.warning("Database persistence for CodeChunk failed, falling back to local index", error=str(e))
-                await db.rollback()
+                bind = db.get_bind() if hasattr(db, "get_bind") else getattr(db, "bind", None)
+                if bind and hasattr(bind, "dialect"):
+                    dialect_str = bind.dialect.name
+            except Exception:
+                pass
+
+            if dialect_str == "postgresql":
+                try:
+                    from backend.models.database import CodeChunk
+                    for chunk, emb in zip(chunks, embeddings):
+                        db_chunk = CodeChunk(
+                            id=chunk["chunk_id"],
+                            project_id=project_id,
+                            file_id=chunk.get("file_id"),
+                            file_path=chunk["file_path"],
+                            language=chunk.get("language"),
+                            symbol_name=chunk.get("symbol_name"),
+                            symbol_type=chunk.get("symbol_type"),
+                            class_name=chunk.get("class_name"),
+                            start_line=chunk.get("start_line", 1),
+                            end_line=chunk.get("end_line", 1),
+                            chunk_type=chunk.get("chunk_type", "code"),
+                            content=chunk.get("content", ""),
+                            contextualized_text=chunk.get("contextualized_text", ""),
+                            embedding=emb,
+                            chunk_metadata=chunk.get("metadata", {}),
+                        )
+                        db.add(db_chunk)
+                    await db.commit()
+                    logger.info("Chunks successfully persisted to PostgreSQL", count=len(chunks))
+                except Exception as e:
+                    logger.warning("Database persistence for CodeChunk failed, falling back to local index", error=str(e))
+                    await db.rollback()
 
     async def search(
         self,

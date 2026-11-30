@@ -97,21 +97,31 @@ class RelationshipType(str, enum.Enum):
     AFFECTS = "AFFECTS"
     DATA_FLOWS_TO = "DATA_FLOWS_TO"
     OVERRIDES = "OVERRIDES"
+    REFERENCES = "REFERENCES"
+    DECLARES = "DECLARES"
+    CONNECTS_TO = "CONNECTS_TO"
+    INSTANTIATES = "INSTANTIATES"
 
 
 class NodeType(str, enum.Enum):
     REPOSITORY = "REPOSITORY"
     PROJECT = "PROJECT"
     FOLDER = "FOLDER"
+    DIRECTORY = "DIRECTORY"
     FILE = "FILE"
     MODULE = "MODULE"
+    PACKAGE = "PACKAGE"
     CLASS = "CLASS"
+    INTERFACE = "INTERFACE"
     FUNCTION = "FUNCTION"
     METHOD = "METHOD"
     VARIABLE = "VARIABLE"
+    IMPORT = "IMPORT"
     API = "API"
     DATABASE = "DATABASE"
+    DATABASE_ENTITY = "DATABASE_ENTITY"
     REQUIREMENT = "REQUIREMENT"
+    DEPENDENCY = "DEPENDENCY"
     DOCUMENTATION = "DOCUMENTATION"
     TEST = "TEST"
     FEATURE = "FEATURE"
@@ -160,6 +170,7 @@ class Project(Base):
     git_available = Column(Boolean, default=False)
     git_branch = Column(String(255), nullable=True)
     git_commit_count = Column(Integer, nullable=True)
+    current_sdlc_mode = Column(String(64), default="reverse_engineering", nullable=True)
 
     # Relationships
     files = relationship("RepositoryFile", back_populates="project", cascade="all, delete-orphan")
@@ -538,3 +549,9 @@ class CodeChunk(Base):
         Index("ix_code_chunks_file_path", "project_id", "file_path"),
         Index("ix_code_chunks_symbol", "project_id", "symbol_name"),
     )
+
+
+# ─── Phase 7: Register Requirements Engineering models with shared Base ───────
+# This import registers GeneratedDocument and RequirementRecord with Base.metadata
+# so that Base.metadata.create_all() creates the Phase 7 tables.
+from backend.reqeng import db_models as _reqeng_db_models  # noqa: E402, F401
